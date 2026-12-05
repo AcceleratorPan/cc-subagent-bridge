@@ -1,0 +1,97 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { decidePermission, isInsideCwd } from './permission.mjs'
+
+const STD_OPTS = [
+  { optionId: 'o1', name: 'Always Allow', kind: 'allow_always' },
+  { optionId: 'o2', name: 'Allow Once', kind: 'allow_once' },
+  { optionId: 'o3', name: 'Reject Once', kind: 'reject_once' },
+  { optionId: 'o4', name: 'Reject Always', kind: 'reject_always' },
+]
+
+describe('decidePermission', () => {
+  const cwd = fs.realpathSync(os.tmpdir())
+  const inside = path.join(cwd, 'sub', 'file.txt')
+  const outside = path.join(path.dirname(cwd), 'outside-secret.txt')
+
+  it('allows read/search/think/fetch under all policies using allow_once', () => {
+    for (const policy of ['read-only', 'workspace-auto', 'never-prompt']) {
+      for (const kind of ['read', 'search', 'think', 'fetch']) {
+        const res = decidePermission(policy, { kind, locations: [{ path: outside }] }, STD_OPTS, cwd)
+        assert.equal(res.allowed, true)
+        assert.deepEqual(res.response, { outcome: { outcome: 'selected', optionId: 'o2' } })
+      }
+    }
+  })
+
+  it('rejects edit/delete/move/execute/unknown under read-only with reject_once (never reject_always)', () => {
+    for (const kind of ['edit', 'delete', 'move', 'execute', 'switch_mode', 'other', undefined]) {
+      const res = decidePermission('read-only', { kind, locations: [{ path: inside }] }, STD_OPTS, cwd)
+      assert.equal(res.allowed, false)
+      assert.deepEqual(res.response, { outcome: { outcome: 'selected', optionId: 'o3' } })
+    }
+  })
+
+  it('under workspace-auto allows inside-cwd writes and execute, rejects outside-cwd and unknown kinds', () => {
+    assert.deepEqual(
+      decidePermission('workspace-auto', { kind: 'edit', locations: [{ path: inside }] }, STD_OPTS, cwd),
+      { allowed: true, response: { outcome: { outcome: 'selected', optionId: 'o2' } } },
+    )
+    assert.deepEqual(
+      decidePermission('workspace-auto', { kind: 'execute' }, STD_OPTS, cwd),
+      { allowed: true, response: { outcome: { outcome: 'selected', optionId: 'o2' } } },
+    )
+    assert.deepEqual(
+      decidePermission('workspace-auto', { kind: 'edit', locations: [{ path: outside }] }, STD_OPTS, cwd),
+      { allowed: false, response: { outcome: { outcome: 'selected', optionId: 'o3' } } },
+    )
+    assert.deepEqual(
+      decidePermission('workspace-auto', { kind: 'edit', locations: [] }, STD_OPTS, cwd),
+      { allowed: false, response: { outcome: { outcome: 'selected', optionId: 'o3' } } },
+    )
+    for (const kind of ['switch_mode', 'other', 'mystery']) {
+      assert.equal(decidePermission('workspace-auto', { kind }, STD_OPTS, cwd).allowed, false)
+    }
+  })
+
+  it('under never-prompt selects allow_once first, falling back to allow_always only when allow_once is absent', () => {
+    assert.deepEqual(
+      decidePermission('never-prompt', { kind: 'other' }, STD_OPTS, cwd),
+      { allowed: true, response: { outcome: { outcome: 'selected', optionId: 'o2' } } },
+    )
+    assert.deepEqual(
+      decidePermission('never-prompt', { kind: 'execute' }, [{ optionId: 'always', kind: 'allow_always' }], cwd),
+      { allowed: true, response: { outcome: { outcome: 'selected', optionId: 'always' } } },
+    )
+    // workspace-auto never picks allow_always even if allow_once is absent
+    assert.deepEqual(
+      decidePermission('workspace-auto', { kind: 'execute' }, [{ optionId: 'always', kind: 'allow_always' }], cwd),
+      { allowed: false, response: { outcome: { outcome: 'cancelled' } } },
+    )
+  })
+
+  it('returns cancelled when rejecting and no reject_once option exists (never picks reject_always)', () => {
+    const onlyRejectAlways = [{ optionId: 'ra', kind: 'reject_always' }]
+    assert.deepEqual(
+      decidePermission('read-only', { kind: 'execute' }, onlyRejectAlways, cwd),
+      { allowed: false, response: { outcome: { outcome: 'cancelled' } } },
+    )
+  })
+
+  it('resolves symlinked /tmp vs /private/tmp consistently in isInsideCwd', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-perm-sym-'))
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-perm-out-'))
+    const linkInside = path.join(dir, 'escape-link')
+    fs.symlinkSync(outsideDir, linkInside)
+    try {
+      assert.equal(isInsideCwd('/tmp/some-new-file.txt', '/private/tmp'), true)
+      assert.equal(isInsideCwd(path.join(linkInside, 'evil.txt'), dir), false)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(outsideDir, { recursive: true, force: true })
+    }
+  })
+})
