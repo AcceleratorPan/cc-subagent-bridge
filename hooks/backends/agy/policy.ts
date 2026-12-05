@@ -158,6 +158,7 @@ export function roleInstructions(): string {
     'You are running as a subagent of Claude (Claude Code), the lead agent. Claude delegated the task below to you and reads only your final message, so end with a clear, self-contained report: what you did, which files changed, how you verified it, and anything left open or assumed.',
     'Do not spawn nested subagents, swarms or background agents unless the task explicitly asks for them.',
     'Nobody can answer approval prompts or questions mid-task: work autonomously within the permissions you are granted, and list any action that was declined in your report.',
+    'Use your `send_message` tool (if available) to report an urgent blocker or checkpoint to Claude while you continue working; keep your complete final report in your closing reply.',
     'Follow-up messages from Claude may arrive as later turns of this same session.',
     '[End of subagent context]',
   ].join('\n')

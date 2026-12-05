@@ -452,4 +452,62 @@ describe('agy-agent helper integration (fake-agy)', () => {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('forwards outbound send_message via local stdio MCP server and delivers /tool-result back to agy', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-mcp-'))
+    const storePath = path.join(tmp, 'store.json')
+    const socketPath = path.join(tmp, 'ctrl.sock')
+    const logFile = path.join(tmp, 'fake.jsonl')
+    try {
+      const child = spawn(process.execPath, [HELPER], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: makeEnv({ FAKE_AGY_SCENARIO: 'mcp-send-message', FAKE_AGY_LOG: logFile }),
+      })
+      const events = []
+      let buf = ''
+      child.stdout.on('data', d => {
+        buf += d.toString('utf8')
+        const lines = buf.split('\n')
+        buf = lines.pop() ?? ''
+        for (const l of lines) {
+          if (!l.trim()) continue
+          const ev = JSON.parse(l)
+          events.push(ev)
+          if (ev.type === 'call') {
+            assert.equal(ev.tool, 'send_message')
+            assert.deepEqual(ev.arguments, { to: 'main', message: 'Checkpointing', summary: 'Progress ping' })
+            void postSocket(socketPath, '/tool-result', { callId: ev.callId, text: 'delivered to main', isError: false })
+          }
+        }
+      })
+      child.stdin.end(
+        JSON.stringify({
+          op: 'run',
+          agyPath: FAKE_AGY,
+          cwd: tmp,
+          storePath,
+          controlSocket: socketPath,
+          claudeTools: true,
+          sandbox: 'workspace-write',
+          permission: 'workspace-auto',
+          input: 'Ping main via send_message.',
+        }),
+      )
+      const code = await new Promise(r => child.on('exit', c => r(c)))
+      assert.equal(code, 0)
+      const fin = events.find(e => e.type === 'final')
+      assert.equal(fin?.status, 'completed')
+      assert.equal(fin?.text, 'MCP call finished.')
+      const mcpLogs = readFakeLogs(logFile)
+      const listEntry = mcpLogs.find(l => l.event === 'mcp_list')
+      assert.equal(listEntry?.listRes?.result?.tools?.[0]?.name, 'send_message')
+      const callEntry = mcpLogs.find(l => l.event === 'mcp_call')
+      assert.deepEqual(callEntry?.callRes?.result, {
+        content: [{ type: 'text', text: 'delivered to main' }],
+        isError: false,
+      })
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

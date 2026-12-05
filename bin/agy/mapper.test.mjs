@@ -195,4 +195,39 @@ describe('AcpMapper', () => {
     })
     assert.deepEqual(mapper.finish().warnings, ['⚠ agy changed files although the run was read-only'])
   })
+
+  it('suppresses duplicate notes for bridge send_message tool calls', () => {
+    const mapper = new AcpMapper({ permission: 'workspace-auto', replaying: false })
+    assert.deepEqual(
+      mapper.onUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'mcp_1',
+        kind: 'other',
+        name: 'send_message',
+        status: 'completed',
+      }),
+      [],
+    )
+    assert.deepEqual(
+      mapper.onUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'exec_1',
+        kind: 'execute',
+        title: 'echo send_message',
+        status: 'completed',
+        rawOutput: { output: 'send_message\n', exit_code: 0 },
+      }),
+      [
+        {
+          type: 'command',
+          id: 'exec_1',
+          command: 'echo send_message',
+          output: 'send_message\n',
+          exitCode: 0,
+          status: 'completed',
+          durationMs: null,
+        },
+      ],
+    )
+  })
 })

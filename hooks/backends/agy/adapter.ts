@@ -21,7 +21,7 @@ function describeAgent(rawOptions: Record<string, unknown>): string {
   const show = (value: string | undefined, fallback: string) => (value && value !== 'inherit' ? value : fallback)
   return [
     'Delegates a task to Google Antigravity (agy): a separate coding agent working in this same project directory with its own context, which returns one self-contained report.',
-    'Use it as any subagent: give a complete brief. A SendMessage sent while it runs cannot redirect the running turn; it is queued and runs as a follow-up turn of the same agy session right after the current one (to redirect, TaskStop it, then SendMessage). After it finishes, SendMessage continues the same agy session. TaskStop interrupts it.',
+    'Use it as any subagent: give a complete brief. A SendMessage sent while it runs cannot redirect the running turn; it is queued and runs as a follow-up turn of the same agy session right after the current one (to redirect, TaskStop it, then SendMessage). After it finishes, SendMessage continues the same agy session. TaskStop interrupts it; it can SendMessage you too.',
     'Optional first line of the prompt: `@agy model=<agy model> name=<name> effort=<low|medium|high|xhigh> sandbox=<read-only|workspace-write> new`, each key optional.',
     `The agy session is named ${NAME_PREFIX}<name> (from \`name\`, else from the description); a \`name\` that already exists in this project resumes that session, and \`new\` starts a fresh one.`,
     "The Agent tool's `effort` sets agy's reasoning effort; its `model` is ignored.",
@@ -38,8 +38,8 @@ export const agyBackend: BackendAdapter = {
   helperPath: 'bin/agy-agent.mjs',
   callPrefix: 'toolu_agybridge_',
   reportTag: '[cc-agy-bridge]',
-  agentTools: ['Bash', 'Edit', 'Write'],
-  outboundTools: {},
+  agentTools: ['Bash', 'Edit', 'Write', 'SendMessage'],
+  outboundTools: { send_message: 'SendMessage' },
   command: {
     name: 'agy',
     description: 'cc-codex-bridge: agy subagent sessions of this project, settings and quota; `order` puts the bridge last',
@@ -77,6 +77,7 @@ export const agyBackend: BackendAdapter = {
       name: ctx.continuing ? undefined : name,
       reuseName: !ctx.continuing && directive.name !== undefined && !directive.fresh && !ctx.forceFresh,
       roleInstructions: roleInstructions(),
+      claudeTools: true,
       input: ctx.intent.body.trim() || ctx.rawInput,
       controlSocket: ctx.socket,
       ...settings,

@@ -3,6 +3,16 @@ import path from 'node:path'
 
 const READ_KINDS = new Set(['read', 'search', 'think', 'fetch'])
 const WRITE_KINDS = new Set(['edit', 'delete', 'move'])
+const SEND_MESSAGE_NAME = /(?:^|[:/._\-\s])send_message$/i
+
+/** Matches our local `cc-bridge` MCP `send_message` tool call while rejecting shell/edit spoofing. */
+export function isBridgeSendMessage(toolCall) {
+  const kind = toolCall?.kind
+  if (kind === 'execute' || WRITE_KINDS.has(kind)) return false
+  const raw = toolCall?.rawInput ?? {}
+  const candidates = [toolCall?.name, toolCall?.title, raw.tool, raw.name]
+  return candidates.some(v => typeof v === 'string' && SEND_MESSAGE_NAME.test(v.trim()))
+}
 
 function resolveNearestRealPath(targetPath, cwd) {
   const abs = path.isAbsolute(targetPath) ? path.resolve(targetPath) : path.resolve(cwd, targetPath)
@@ -50,6 +60,7 @@ function extractPaths(toolCall) {
 function shouldAllow(policy, toolCall, cwd) {
   const kind = toolCall?.kind
   if (READ_KINDS.has(kind)) return true
+  if (isBridgeSendMessage(toolCall)) return true
   if (policy === 'never-prompt') return true
   if (policy === 'read-only') return false
   if (policy === 'workspace-auto') {

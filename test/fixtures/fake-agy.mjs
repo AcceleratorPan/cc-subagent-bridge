@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import { createInterface } from 'node:readline'
 
@@ -120,6 +121,7 @@ function respondConfig(method, id, params) {
 let activePromptId = null
 let activeSessionId = 'sess-fake-1'
 let promptCount = 0
+let storedMcpServers = []
 
 const rl = createInterface({ input: process.stdin })
 rl.on('close', () => process.exit(0))
@@ -176,6 +178,7 @@ rl.on('line', async line => {
         await new Promise(r => setTimeout(r, 350))
       }
       activeSessionId = process.env.FAKE_AGY_SESSION_ID || 'sess-fake-1'
+      storedMcpServers = Array.isArray(params?.mcpServers) ? params.mcpServers : []
       respond(id, {
         sessionId: activeSessionId,
         models: MODELS,
@@ -323,6 +326,55 @@ rl.on('line', async line => {
         })
         activePromptId = null
         respond(id, { stopReason: 'end_turn', usage: { inputTokens: 50, cachedReadTokens: 0, cachedWriteTokens: 0, outputTokens: 5, thoughtTokens: 0 } })
+        break
+      }
+      if (scenario === 'mcp-send-message') {
+        const srv = storedMcpServers[0]
+        if (!srv?.command) {
+          respondError(id, -32000, 'missing mcpServers entry')
+          break
+        }
+        const mcpChild = spawn(srv.command, srv.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'] })
+        const mcpRl = createInterface({ input: mcpChild.stdout })
+        let mcpSeq = 1
+        const mcpPending = new Map()
+        const mcpRpc = (m, p) =>
+          new Promise((resolve, reject) => {
+            const rid = mcpSeq++
+            mcpPending.set(rid, { resolve, reject })
+            mcpChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: rid, method: m, params: p }) + '\n')
+          })
+        mcpRl.on('line', l => {
+          if (!l.trim()) return
+          const res = JSON.parse(l)
+          const p = mcpPending.get(res.id)
+          if (p) {
+            mcpPending.delete(res.id)
+            p.resolve(res)
+          }
+        })
+        try {
+          const disc = await mcpRpc('server/discover', {})
+          record({ event: 'mcp_discover', disc })
+          const initRes = await mcpRpc('initialize', { protocolVersion: '2025-11-25', capabilities: {} })
+          mcpChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\n')
+          const listRes = await mcpRpc('tools/list', {})
+          record({ event: 'mcp_list', initRes, listRes })
+          const callRes = await mcpRpc('tools/call', {
+            name: 'send_message',
+            arguments: { to: 'main', message: 'Checkpointing', summary: 'Progress ping' },
+          })
+          record({ event: 'mcp_call', callRes })
+          notify('session/update', {
+            sessionId: sid,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'MCP call finished.' } },
+          })
+          activePromptId = null
+          respond(id, { stopReason: 'end_turn', usage: { inputTokens: 80, cachedReadTokens: 0, cachedWriteTokens: 0, outputTokens: 15, thoughtTokens: 0 } })
+        } finally {
+          mcpChild.stdin.end()
+          mcpChild.kill('SIGTERM')
+        }
         break
       }
 

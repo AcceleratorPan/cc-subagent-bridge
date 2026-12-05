@@ -148,10 +148,20 @@ async function run(req) {
     resolvePromptDone = r
   })
   const early = []
+  let callSeq = 0
+  const pendingCalls = new Map()
+
+  const cancelPendingCalls = (reason = 'Cancelled') => {
+    for (const [, resolve] of pendingCalls) {
+      resolve({ text: reason, isError: true })
+    }
+    pendingCalls.clear()
+  }
 
   const requestCancel = () => {
     cancelRequested = true
     client?.cancelPendingServerRequests()
+    cancelPendingCalls()
     if (sessionId && promptSent && !finished) {
       client?.notify('session/cancel', { sessionId })
     }
@@ -192,6 +202,34 @@ async function run(req) {
         }
         if (request.url === '/interrupt') {
           requestCancel()
+          return reply(200, { ok: true })
+        }
+        if (request.url === '/outbound-call') {
+          const callId = `agy-call-${++callSeq}`
+          const answerPromise = new Promise(resolve => {
+            pendingCalls.set(callId, resolve)
+          })
+          request.on('close', () => {
+            const pending = pendingCalls.get(callId)
+            if (pending) {
+              pendingCalls.delete(callId)
+              pending({ text: 'Bridge caller closed connection', isError: true })
+            }
+          })
+          emit({
+            type: 'call',
+            callId,
+            tool: String(data.tool ?? ''),
+            arguments: data.arguments ?? {},
+          })
+          const result = await answerPromise
+          return reply(200, result)
+        }
+        if (request.url === '/tool-result') {
+          const resolve = pendingCalls.get(data.callId)
+          if (!resolve) return reply(404, { ok: false, reason: 'unknown callId' })
+          pendingCalls.delete(data.callId)
+          resolve({ text: String(data.text ?? ''), isError: Boolean(data.isError) })
           return reply(200, { ok: true })
         }
         reply(404, { ok: false })
@@ -246,6 +284,12 @@ async function run(req) {
     const supportsResume = Boolean(sessionCaps.resume)
     const supportsLoad = Boolean(caps.loadSession ?? caps.load_session ?? sessionCaps.load)
 
+    const mcpServerPath = path.resolve(import.meta.dirname, 'agy/mcp-bridge-server.mjs')
+    const mcpServers =
+      req.claudeTools && req.controlSocket
+        ? [{ name: 'cc-bridge', command: process.execPath, args: [mcpServerPath, '--socket', req.controlSocket], env: [] }]
+        : []
+
     const existing = req.sessionId
       ? findSessionById(req.sessionId, req.storePath)
       : req.reuseName && req.name
@@ -261,7 +305,7 @@ async function run(req) {
       if (supportsResume || supportsLoad) {
         const method = supportsResume ? 'session/resume' : 'session/load'
         try {
-          openRes = await client.request(method, { sessionId: targetSessionId, cwd, mcpServers: [] }, 60_000)
+          openRes = await client.request(method, { sessionId: targetSessionId, cwd, mcpServers }, 60_000)
           sessionId = openRes?.sessionId || targetSessionId
           resumed = true
         } catch (err) {
@@ -281,7 +325,7 @@ async function run(req) {
     }
 
     if (!openRes) {
-      openRes = await client.request('session/new', { cwd, mcpServers: [] }, 60_000)
+      openRes = await client.request('session/new', { cwd, mcpServers }, 60_000)
       sessionId = openRes.sessionId
       created = true
       resumed = false
@@ -382,6 +426,7 @@ async function run(req) {
       }
     }
   } finally {
+    cancelPendingCalls('AGY helper ended before responding')
     resolvePromptDone()
     control?.close()
     if (req.controlSocket) fs.rmSync(req.controlSocket, { force: true })

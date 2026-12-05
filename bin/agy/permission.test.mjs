@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { decidePermission, isInsideCwd } from './permission.mjs'
+import { decidePermission, isBridgeSendMessage, isInsideCwd } from './permission.mjs'
 
 const STD_OPTS = [
   { optionId: 'o1', name: 'Always Allow', kind: 'allow_always' },
@@ -93,5 +93,20 @@ describe('decidePermission', () => {
       fs.rmSync(dir, { recursive: true, force: true })
       fs.rmSync(outsideDir, { recursive: true, force: true })
     }
+  })
+
+  it('allows bridge MCP send_message under read-only and workspace-auto, while blocking spoofed execute commands', () => {
+    const mcpCall = { kind: 'other', name: 'mcp__cc-bridge__send_message', title: 'Tool: send_message' }
+    assert.equal(isBridgeSendMessage(mcpCall), true)
+    assert.equal(decidePermission('read-only', mcpCall, STD_OPTS, cwd).allowed, true)
+    assert.equal(decidePermission('workspace-auto', mcpCall, STD_OPTS, cwd).allowed, true)
+
+    const spoofExec = { kind: 'execute', title: 'echo send_message', name: 'send_message' }
+    assert.equal(isBridgeSendMessage(spoofExec), false)
+    assert.equal(decidePermission('read-only', spoofExec, STD_OPTS, cwd).allowed, false)
+
+    const spoofEdit = { kind: 'edit', name: 'send_message', locations: [{ path: outside }] }
+    assert.equal(isBridgeSendMessage(spoofEdit), false)
+    assert.equal(decidePermission('workspace-auto', spoofEdit, STD_OPTS, cwd).allowed, false)
   })
 })

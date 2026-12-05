@@ -1,4 +1,5 @@
 import { buildPatchChanges } from './diff.mjs'
+import { isBridgeSendMessage } from './permission.mjs'
 
 const OUTPUT_LIMIT = 30_000
 const SUMMARY_LIMIT = 200
@@ -206,6 +207,7 @@ export class AcpMapper {
       case 'switch_mode':
         break
       default: {
+        if (isBridgeSendMessage(entry)) break
         const detail = entry.title || entry.name || entry.kind || 'tool'
         events.push({ type: 'note', text: clip(`${detail} (${status})`, SUMMARY_LIMIT) })
         break

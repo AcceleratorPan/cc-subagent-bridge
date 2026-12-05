@@ -32,6 +32,7 @@ describe('agyBackend.buildRunRequest', () => {
       name: 'claude-subagent-fix-build',
       reuseName: true,
       roleInstructions: roleInstructions(),
+      claudeTools: true,
       input: 'Repair tests',
       controlSocket: '/tmp/cc-codex-bridge/agent_1.sock',
       model: 'gemini-4-carbon',
@@ -96,7 +97,10 @@ describe('agyBackend.describeAgent & threadNotice & runCommand', () => {
     expect(desc).toContain('Keep at most 5 agy subagents running at once (codex subagents count separately).')
     expect(desc).toContain('do not retry: tell the user.')
     expect(desc).toContain('effort=<low|medium|high|xhigh>')
+    expect(desc).toContain('SendMessage')
     expect(desc).not.toContain('xhigh|max')
+    expect(agyBackend.agentTools).toContain('SendMessage')
+    expect(agyBackend.outboundTools).toEqual({ send_message: 'SendMessage' })
   })
 
   test('threadNotice formats agy session summary', () => {
