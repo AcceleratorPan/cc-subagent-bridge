@@ -99,6 +99,12 @@ export function find(cwd, name, storePath = defaultStorePath()) {
   return matches[0]
 }
 
+export function findById(sessionId, storePath = defaultStorePath()) {
+  if (!sessionId) return undefined
+  const store = readStore(storePath, false)
+  return store.sessions.find(s => s.sessionId === sessionId)
+}
+
 export async function claimName(cwd, base, sessionId, model = null, storePath = defaultStorePath(), lockOpts) {
   const targetCwd = normalizeCwd(cwd)
   return withLock(storePath, lockOpts, () => {

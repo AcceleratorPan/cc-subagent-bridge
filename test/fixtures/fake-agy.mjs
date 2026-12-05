@@ -98,6 +98,25 @@ const CONFIG_OPTIONS = [
   },
 ]
 
+let currentConfigOptions = CONFIG_OPTIONS.map(o => ({ ...o }))
+
+function updateConfigOption(configId, value) {
+  currentConfigOptions = currentConfigOptions.map(o => (o.id === configId ? { ...o, currentValue: value } : o))
+  return currentConfigOptions
+}
+
+function respondConfig(method, id, params) {
+  if (method === 'session/set_config_option' && params?.configId) {
+    respond(id, { configOptions: updateConfigOption(params.configId, params.value) })
+    return
+  }
+  if (method === 'session/set_mode' && params?.modeId) {
+    respond(id, { configOptions: updateConfigOption('mode', params.modeId) })
+    return
+  }
+  respond(id, { configOptions: currentConfigOptions })
+}
+
 let activePromptId = null
 let activeSessionId = 'sess-fake-1'
 let promptCount = 0
@@ -220,7 +239,7 @@ rl.on('line', async line => {
     case 'session/set_config_option':
     case 'session/set_model':
     case 'session/set_mode':
-      respond(id, { configOptions: CONFIG_OPTIONS })
+      respondConfig(method, id, params)
       break
 
     case 'session/prompt': {

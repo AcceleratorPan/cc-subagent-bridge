@@ -154,7 +154,7 @@ describe('agy-agent helper integration (fake-agy)', () => {
     const storePath = path.join(tmp, 'store.json')
     const logFile = path.join(tmp, 'fake.jsonl')
     try {
-      await claimName(tmp, 'claude-subagent-reuse', 'sess-old-1', 'gemini-4-neon', storePath)
+      await claimName(tmp, 'claude-subagent-reuse', 'sess-old-1', 'gemini-4-carbon', storePath)
       // 1) With noResume=1 -> uses session/load and replay gate drops old history
       const loadRes = await runHelper(
         {
@@ -198,6 +198,9 @@ describe('agy-agent helper integration (fake-agy)', () => {
       const methods = readFakeLogs(logFile).filter(l => l.event === 'rpc').map(l => l.method)
       assert.equal(methods.includes('session/resume'), true)
       assert.equal(methods.includes('session/load'), false)
+      const resumeThread = resumeRes.events.find(e => e.type === 'thread')
+      assert.equal(resumeThread?.name, 'claude-subagent-reuse')
+      assert.equal(resumeThread?.model, 'gemini-4-carbon')
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }

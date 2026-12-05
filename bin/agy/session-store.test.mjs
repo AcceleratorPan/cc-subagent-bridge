@@ -9,6 +9,7 @@ import {
   claimName,
   DEFAULT_LOCK_OPTS,
   find,
+  findById,
   list,
   MAX_SESSIONS,
   normalizeCwd,
@@ -149,6 +150,8 @@ describe('session-store', () => {
       assert.equal(saved.sessions[0].sessionId, 'sid-newest')
       assert.equal(await touch('sid-newest', { model: 'm3' }, storePath), true)
       assert.equal(find(dir, 'claude-subagent-newest', storePath)?.model, 'm3')
+      assert.equal(findById('sid-newest', storePath)?.name, 'claude-subagent-newest')
+      assert.equal(findById('sid-nonexistent', storePath), undefined)
       assert.equal(await remove('sid-newest', storePath), true)
       assert.equal(find(dir, 'claude-subagent-newest', storePath), undefined)
     } finally {

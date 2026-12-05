@@ -15,7 +15,7 @@ import { buildAgyArgs } from './agy/args.mjs'
 import { classifyError, isSessionNotFoundError } from './agy/errors.mjs'
 import { AcpMapper } from './agy/mapper.mjs'
 import { decidePermission } from './agy/permission.mjs'
-import { claimName, find as findSession, list as listSessions, remove as removeSession, touch as touchSession } from './agy/session-store.mjs'
+import { claimName, find as findSession, findById as findSessionById, list as listSessions, remove as removeSession, touch as touchSession } from './agy/session-store.mjs'
 
 const VERSION = '0.3.0'
 const USAGE_LIMIT = 1500
@@ -59,35 +59,38 @@ function mapUsage(rawUsage) {
   }
 }
 
-async function applySessionConfig(client, sessionId, openRes, req, created) {
+async function applySessionConfig(client, sessionId, openRes, req, created, storedModel) {
   let configOptions = openRes?.configOptions
   let effectiveModel = openRes?.models?.currentModelId ?? findConfigOption(configOptions, 'model')?.currentValue ?? null
   let effectiveEffort = findConfigOption(configOptions, 'thought_level')?.currentValue ?? null
 
-  const requestedModel = req.model ?? (created ? req.defaultModel : undefined)
+  const requestedModel = req.model ?? (created ? req.defaultModel : (storedModel ?? req.defaultModel))
   let usedCompoundModel = false
 
   if (requestedModel) {
-    try {
-      if (isCompoundModelId(openRes, requestedModel)) {
-        await client.request('session/set_model', { sessionId, modelId: requestedModel }, 15_000)
-        effectiveModel = requestedModel
-        usedCompoundModel = true
-      } else {
-        const res = await client.request('session/set_config_option', { sessionId, configId: 'model', value: requestedModel }, 15_000)
-        if (Array.isArray(res?.configOptions)) configOptions = res.configOptions
-        effectiveModel = findConfigOption(configOptions, 'model')?.currentValue ?? requestedModel
+    const isCompound = isCompoundModelId(openRes, requestedModel)
+    if (isCompound) usedCompoundModel = true
+    if (requestedModel !== effectiveModel) {
+      try {
+        if (isCompound) {
+          await client.request('session/set_model', { sessionId, modelId: requestedModel }, 15_000)
+          effectiveModel = requestedModel
+        } else {
+          const res = await client.request('session/set_config_option', { sessionId, configId: 'model', value: requestedModel }, 15_000)
+          if (Array.isArray(res?.configOptions)) configOptions = res.configOptions
+          effectiveModel = findConfigOption(configOptions, 'model')?.currentValue ?? requestedModel
+        }
+      } catch (err) {
+        if (classifyError(err, client.stderr).halt) throw err
+        emit({ type: 'note', text: `agy could not set model ${requestedModel}: ${err.message}; using default` })
       }
-    } catch (err) {
-      if (classifyError(err, client.stderr).halt) throw err
-      emit({ type: 'note', text: `agy could not set model ${requestedModel}: ${err.message}; using default` })
     }
   }
 
   const thoughtOpt = findConfigOption(configOptions, 'thought_level')
   const explicitEffort = req.effort
   const stepEffort = req.effortStep
-  const defaultEffort = created && !usedCompoundModel ? req.defaultEffort : undefined
+  const defaultEffort = !usedCompoundModel ? req.defaultEffort : undefined
   let targetEffort = explicitEffort ?? defaultEffort
 
   if (!explicitEffort && stepEffort && thoughtOpt?.options?.length) {
@@ -98,7 +101,7 @@ async function applySessionConfig(client, sessionId, openRes, req, created) {
     targetEffort = values[nextIdx]
   }
 
-  if (targetEffort) {
+  if (targetEffort && targetEffort !== effectiveEffort) {
     try {
       const res = await client.request('session/set_config_option', { sessionId, configId: 'thought_level', value: targetEffort }, 15_000)
       if (Array.isArray(res?.configOptions)) configOptions = res.configOptions
@@ -243,7 +246,11 @@ async function run(req) {
     const supportsResume = Boolean(sessionCaps.resume)
     const supportsLoad = Boolean(caps.loadSession ?? caps.load_session ?? sessionCaps.load)
 
-    const existing = !req.sessionId && req.reuseName && req.name ? findSession(cwd, req.name, req.storePath) : undefined
+    const existing = req.sessionId
+      ? findSessionById(req.sessionId, req.storePath)
+      : req.reuseName && req.name
+        ? findSession(cwd, req.name, req.storePath)
+        : undefined
     const targetSessionId = req.sessionId || existing?.sessionId
     let openRes
     let created = false
@@ -282,10 +289,10 @@ async function run(req) {
 
     mapper.endReplay()
 
-    const { effectiveModel, effectiveEffort } = await applySessionConfig(client, sessionId, openRes, req, created)
+    const { effectiveModel, effectiveEffort } = await applySessionConfig(client, sessionId, openRes, req, created, existing?.model)
 
     if (created) {
-      const baseName = req.name || `claude-subagent-${String(sessionId).slice(0, 8)}`
+      const baseName = req.name || existing?.name || `claude-subagent-${String(sessionId).slice(0, 8)}`
       resolvedName = await claimName(cwd, baseName, sessionId, effectiveModel, req.storePath)
     } else {
       await touchSession(sessionId, { ...(effectiveModel ? { model: effectiveModel } : {}) }, req.storePath)
