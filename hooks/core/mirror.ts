@@ -1,12 +1,12 @@
-// How codex's work shows in its Claude agent's transcript: each command and
+// How a backend's work shows in its Claude agent's transcript: each command and
 // file change as the Claude tool call that does the same (Bash, Edit, Write),
-// answered with what codex got; codex's messages and notes as the agent's text.
+// answered with what the backend got; messages and notes as the agent's text.
 
 export type Hunk = { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] }
 
 /**
- * A tool call the bridge answers itself, with codex's outcome: the tool's own
- * result shape, or a refusal carrying codex's error.
+ * A tool call the bridge answers itself, with the backend's outcome: the tool's
+ * own result shape, or a refusal carrying the backend's error.
  */
 export type MirroredCall = {
   name: 'Bash' | 'Edit' | 'Write'
@@ -63,19 +63,19 @@ export function commandInput(command: string) {
   return { command }
 }
 
-export function mirrorCommand(event: CommandEvent): MirroredCall {
+export function mirrorCommand(event: CommandEvent, label: string): MirroredCall {
   const input = commandInput(event.command)
   const failed = event.status === 'declined' || event.status === 'failed' || (event.exitCode !== null && event.exitCode !== 0)
   if (failed) {
-    const text = event.status === 'declined' ? 'Command declined by the codex sandbox' : event.exitCode === null ? 'Command failed' : `Exit code ${event.exitCode}`
+    const text = event.status === 'declined' ? `Command declined by the ${label} sandbox` : event.exitCode === null ? 'Command failed' : `Exit code ${event.exitCode}`
     return { name: 'Bash', input, answer: { deny: text + (event.output ? `\n${event.output}` : '') } }
   }
   return { name: 'Bash', input, answer: { result: { stdout: event.output, stderr: '', interrupted: false } } }
 }
 
 /** One call per hunk of an update, a Write per added file, a Bash `rm` per deleted one. */
-export function mirrorPatch(event: PatchEvent): MirroredCall[] {
-  const failure = event.status === 'failed' || event.status === 'declined' ? { deny: `codex's patch ${event.status}` } : undefined
+export function mirrorPatch(event: PatchEvent, label: string): MirroredCall[] {
+  const failure = event.status === 'failed' || event.status === 'declined' ? { deny: `${label}'s patch ${event.status}` } : undefined
   return event.changes.flatMap((change): MirroredCall[] => {
     if (change.kind === 'add') {
       const input = { file_path: change.path, content: change.diff }
@@ -83,7 +83,7 @@ export function mirrorPatch(event: PatchEvent): MirroredCall[] {
       return [{ name: 'Write', input, answer: failure ?? { result } }]
     }
     if (change.kind === 'delete') {
-      const input = { command: `rm ${JSON.stringify(change.path)}`, description: `Delete ${change.path} (codex apply_patch)` }
+      const input = { command: `rm ${JSON.stringify(change.path)}`, description: `Delete ${change.path} (${label} apply_patch)` }
       return [{ name: 'Bash', input, answer: failure ?? { result: { stdout: '', stderr: '', interrupted: false } } }]
     }
     const hunks = parseHunks(change.diff)
@@ -101,7 +101,7 @@ export function mirrorPatch(event: PatchEvent): MirroredCall[] {
       return { name: 'Edit', input, answer: failure ?? { result } }
     })
     if (change.movePath) {
-      const input = { command: `mv ${JSON.stringify(change.path)} ${JSON.stringify(change.movePath)}`, description: `Move ${change.path} to ${change.movePath} (codex apply_patch)` }
+      const input = { command: `mv ${JSON.stringify(change.path)} ${JSON.stringify(change.movePath)}`, description: `Move ${change.path} to ${change.movePath} (${label} apply_patch)` }
       calls.push({ name: 'Bash', input, answer: failure ?? { result: { stdout: '', stderr: '', interrupted: false } } })
     }
     return calls

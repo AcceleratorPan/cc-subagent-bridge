@@ -1,6 +1,6 @@
 import type { EngineInterface, ProcessSpawnChunk, Register, TurnStepChunk, TurnStepResult, TurnUsage } from 'claude-code'
-import { commandInput, type CommandEvent, type MirroredCall, mirrorCommand, mirrorPatch, type PatchEvent } from './lib/mirror'
-import { movedLast, pluginsAfter } from './lib/order'
+import { commandInput, type CommandEvent, type MirroredCall, mirrorCommand, mirrorPatch, type PatchEvent } from './core/mirror'
+import { movedLast, pluginsAfter } from './core/order'
 import {
   AGENT_NAME,
   NAME_PREFIX,
@@ -10,21 +10,23 @@ import {
   roleInstructions,
   sessionName,
   slug,
-} from './lib/policy'
+} from './backends/codex/policy'
 import {
   type ApiMessage,
-  type FinalEvent,
-  formatReport,
   HANDBACK,
   handbackActive,
   lastReport,
   newInstructions,
   planStep,
   type Row,
+} from './core/step'
+import {
+  type FinalEvent,
+  formatReport,
   type ThreadEvent,
   threadIdFromReport,
   type Usage,
-} from './lib/step'
+} from './backends/codex/report'
 
 type $ = EngineInterface
 type HelperEvent = { type: string; [key: string]: unknown }
@@ -223,7 +225,7 @@ async function loadState($: $, agentId: string, rows: readonly Row[]): Promise<A
   const state = stateOf(agentId)
   if (state.threadId === undefined && state.report === undefined) {
     const stored = (await $.store.get(`agent:${agentId}`)) as Partial<AgentState> | undefined
-    state.report = stored?.report ?? lastReport(rows)
+    state.report = stored?.report ?? lastReport(rows, '[cc-codex-bridge]')
     state.sessionName = stored?.sessionName
     state.threadId = stored?.threadId ?? threadIdFromReport(state.report)
   }
@@ -427,7 +429,7 @@ async function* streamRun(
           break
         }
         case 'command': {
-          const call = mirrorCommand(event as unknown as CommandEvent)
+          const call = mirrorCommand(event as unknown as CommandEvent, 'codex')
           const item = String(event.id)
           const startedId = state.started.get(item)
           if (startedId) {
@@ -441,7 +443,7 @@ async function* streamRun(
           break
         }
         case 'patch':
-          for (const call of mirrorPatch(event as unknown as PatchEvent)) {
+          for (const call of mirrorPatch(event as unknown as PatchEvent, 'codex')) {
             const id = yield* yieldTool(call.name, call.input)
             mirrored.set(id, call.answer)
           }
@@ -540,7 +542,7 @@ async function answerMirrored($: $, e: { tool_use_id: string; agentId?: string }
     state?.started.delete(live.item)
     try {
       const found = await state?.runner?.takeMatching(event => event.type === 'command' && event.id === live.item, signal)
-      return found ? mirrorCommand(found as unknown as CommandEvent).answer : { deny: 'codex stopped before this command finished' }
+      return found ? mirrorCommand(found as unknown as CommandEvent, 'codex').answer : { deny: 'codex stopped before this command finished' }
     } catch (err) {
       if (signal.aborted) return { deny: 'Interrupted' }
       throw err
@@ -666,7 +668,7 @@ export const register: Register = (on, rawOptions) => {
         return yield* streamRun($, options, e, next.signal, agentId, state, viaHandback)
       }
 
-      const plan = planStep(rows, messages, state.report)
+      const plan = planStep(rows, messages, state.report, '[cc-codex-bridge]')
       if (plan.kind === 'run') {
         state.live = true
         const input = [plan.input, ...state.pending.splice(0)].join('\n\n')

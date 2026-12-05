@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'claude-code/testing'
-import { type ApiMessage, formatReport, HANDBACK, handbackActive, planStep, type Row, threadIdFromReport } from './step'
+import { type ApiMessage, HANDBACK, handbackActive, lastReport, planStep, type Row } from './step'
 
 const user = (text: string, toolResults?: Row['toolResults']): Row => ({ role: 'user', text, toolUses: [], toolResults })
 const said = (text: string): Row => ({ role: 'assistant', text, toolUses: [] })
@@ -48,6 +48,13 @@ describe('planStep', () => {
     expect(planStep(rows, [], 'The report.')).toEqual({ kind: 'deliver', report: 'The report.' })
   })
 
+  test('an engine nudge finds a tagged report when knownReport is absent', () => {
+    const tagged = 'Done.\n\n[my-bridge] session x'
+    const rows = [user('Task.'), said(tagged), user('[handback-send-enforce] Your report has not been delivered.')]
+    expect(planStep(rows, [], undefined, '[my-bridge]')).toEqual({ kind: 'deliver', report: tagged })
+    expect(lastReport(rows, '[my-bridge]')).toBe(tagged)
+  })
+
   test('a refused hand-back turns into plain text', () => {
     const missing = '<tool_use_error>Error: No such tool available: SubagentHandback</tool_use_error>'
     expect(planStep([user('Task.'), handback('The report.', missing)], [])).toEqual({ kind: 'text', text: 'The report.' })
@@ -65,38 +72,5 @@ describe('handbackActive', () => {
     const reminder = '<system-reminder>\nYour final report is delivered through SubagentHandback: call SubagentHandback({message: <your full report>}).\n</system-reminder>'
     expect(handbackActive(api(['user', reminder, 'Task.']))).toBe(true)
     expect(handbackActive(api(['user', 'Task.']))).toBe(false)
-  })
-})
-
-describe('reports', () => {
-  const thread = {
-    threadId: '01900000-0000-7000-8000-000000000001',
-    name: 'claude-subagent-auth-fix',
-    resumed: false,
-    path: '/home/u/.codex/sessions/rollout.jsonl',
-    model: 'gpt-6-astra',
-    effort: 'high',
-    serviceTier: 'priority',
-    sandbox: 'workspaceWrite',
-    approvalPolicy: 'never',
-    approvalsReviewer: 'user',
-  }
-  const usage = { inputTokens: 41410, cachedInputTokens: 20480, outputTokens: 53, reasoningOutputTokens: 0 }
-
-  test('carry a line naming the codex session', () => {
-    const report = formatReport({ status: 'completed', text: 'All done.', error: null, usage, lastUsage: null }, thread)
-    expect(report).toContain('All done.')
-    expect(report).toContain('[cc-codex-bridge] codex session claude-subagent-auth-fix')
-    expect(report).toContain('gpt-6-astra/high · fast')
-    expect(threadIdFromReport(report)).toBe(thread.threadId)
-  })
-
-  test('say when the turn failed or was interrupted', () => {
-    expect(formatReport({ status: 'failed', text: '', error: 'rate limited', usage: null, lastUsage: null }, undefined)).toBe(
-      '⚠ The codex turn failed: rate limited',
-    )
-    expect(formatReport({ status: 'interrupted', text: 'half', error: null, usage: null, lastUsage: null }, undefined)).toContain(
-      'interrupted',
-    )
   })
 })

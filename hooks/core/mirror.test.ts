@@ -21,11 +21,11 @@ describe('mirrorCommand', () => {
   test('start and completion use the same Bash input', () => {
     const command = 'printf "hello\\n"'
     expect(commandInput(command)).toEqual({ command })
-    expect(mirrorCommand({ type: 'command', command, output: '', exitCode: 0, status: 'completed', durationMs: 0 }).input).toEqual(commandInput(command))
+    expect(mirrorCommand({ type: 'command', command, output: '', exitCode: 0, status: 'completed', durationMs: 0 }, 'worker').input).toEqual(commandInput(command))
   })
 
   test('a command that passed is a Bash call with its output', () => {
-    const call = mirrorCommand({ type: 'command', command: 'ls', output: 'a\nb\n', exitCode: 0, status: 'completed', durationMs: 3 })
+    const call = mirrorCommand({ type: 'command', command: 'ls', output: 'a\nb\n', exitCode: 0, status: 'completed', durationMs: 3 }, 'worker')
     expect(call).toEqual({ name: 'Bash', input: { command: 'ls' }, answer: { result: { stdout: 'a\nb\n', stderr: '', interrupted: false } } })
   })
 
@@ -34,12 +34,12 @@ describe('mirrorCommand', () => {
     ['completed', 2, 'Exit code 2'],
     ['failed', null, 'Command failed'],
     ['failed', 0, 'Exit code 0'],
-    ['declined', null, 'Command declined by the codex sandbox'],
-    ['declined', 1, 'Command declined by the codex sandbox'],
+    ['declined', null, 'Command declined by the worker sandbox'],
+    ['declined', 1, 'Command declined by the worker sandbox'],
   ] as const) {
     for (const output of ['', 'details\n']) {
       test(`${status} with exit code ${exitCode} and ${output ? 'output' : 'no output'} is refused`, () => {
-        expect(mirrorCommand({ type: 'command', command: 'cmd', output, exitCode, status, durationMs: 0 }).answer).toEqual({
+        expect(mirrorCommand({ type: 'command', command: 'cmd', output, exitCode, status, durationMs: 0 }, 'worker').answer).toEqual({
           deny: text + (output ? `\n${output}` : ''),
         })
       })
@@ -53,7 +53,7 @@ describe('mirrorPatch', () => {
       type: 'patch',
       status: 'completed',
       changes: [{ path: '/p/notes.txt', kind: 'update', movePath: null, diff: '@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n' }],
-    })
+    }, 'worker')
     expect(rest).toEqual([])
     expect(edit?.name).toBe('Edit')
     expect(edit?.input).toEqual({ file_path: '/p/notes.txt', old_string: 'alpha\nbeta\ngamma', new_string: 'alpha\nBETA\ngamma' })
@@ -68,10 +68,10 @@ describe('mirrorPatch', () => {
         { path: '/p/new.txt', kind: 'add', movePath: null, diff: 'hi\n' },
         { path: '/p/old.txt', kind: 'delete', movePath: null, diff: 'bye\n' },
       ],
-    })
+    }, 'worker')
     expect(calls.map(c => c.name)).toEqual(['Write', 'Bash'])
     expect(calls[0]?.input).toEqual({ file_path: '/p/new.txt', content: 'hi\n' })
-    expect(calls[1]?.input).toEqual({ command: 'rm "/p/old.txt"', description: 'Delete /p/old.txt (codex apply_patch)' })
+    expect(calls[1]?.input).toEqual({ command: 'rm "/p/old.txt"', description: 'Delete /p/old.txt (worker apply_patch)' })
     expect(calls[1]?.answer).toEqual({ result: { stdout: '', stderr: '', interrupted: false } })
   })
 
@@ -80,11 +80,11 @@ describe('mirrorPatch', () => {
       type: 'patch',
       status: 'completed',
       changes: [{ path: '/p/old name.txt', kind: 'update', movePath: '/p/new name.txt', diff: '@@ -1 +1 @@\n-old\n+new\n' }],
-    })
+    }, 'worker')
     expect(calls.map(c => c.name)).toEqual(['Edit', 'Bash'])
     expect(calls[1]).toEqual({
       name: 'Bash',
-      input: { command: 'mv "/p/old name.txt" "/p/new name.txt"', description: 'Move /p/old name.txt to /p/new name.txt (codex apply_patch)' },
+      input: { command: 'mv "/p/old name.txt" "/p/new name.txt"', description: 'Move /p/old name.txt to /p/new name.txt (worker apply_patch)' },
       answer: { result: { stdout: '', stderr: '', interrupted: false } },
     })
   })
@@ -99,9 +99,9 @@ describe('mirrorPatch', () => {
           { path: '/p/old.txt', kind: 'delete', movePath: null, diff: 'bye\n' },
           { path: '/p/a', kind: 'update', movePath: '/p/b', diff: '@@ -1 +1 @@\n-old\n+new\n' },
         ],
-      })
+      }, 'worker')
       expect(calls.map(c => c.name)).toEqual(['Write', 'Bash', 'Edit', 'Bash'])
-      expect(calls.map(c => c.answer)).toEqual(Array.from({ length: 4 }, () => ({ deny: `codex's patch ${status}` })))
+      expect(calls.map(c => c.answer)).toEqual(Array.from({ length: 4 }, () => ({ deny: `worker's patch ${status}` })))
     })
   }
 })
