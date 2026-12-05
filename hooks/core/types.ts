@@ -41,7 +41,6 @@ export type RunContext = {
 }
 
 export type CommandContext = {
-  $: $
   options: Record<string, unknown>
   args: string
   cwd: string
