@@ -31,6 +31,7 @@ function describeAgent(rawOptions: Record<string, unknown>): string {
     `The codex session is named ${NAME_PREFIX}<name> (from \`name\`, else from the description); a \`name\` that already exists in this project resumes that codex session with its context, and \`new\` starts a fresh one.`,
     "The Agent tool's `effort` sets codex's reasoning effort; its `model` is ignored.",
     `Defaults: model ${show(options.model, "codex's own")}, effort ${show(options.effort, "codex's own")}, fast ${show(options.fast, "codex's own")}, sandbox ${show(options.sandbox, 'follow-claude')}.`,
+    'Keep at most 5 codex subagents running at once (agy subagents count separately).',
   ].join(' ')
 }
 

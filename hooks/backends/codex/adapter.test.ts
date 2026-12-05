@@ -151,6 +151,7 @@ describe('codexBackend notices and prompts', () => {
     const desc = codexBackend.describeAgent({})
     expect(desc).toContain('Delegates a task to OpenAI Codex:')
     expect(desc).toContain("Defaults: model codex's own, effort codex's own, fast codex's own, sandbox follow-claude.")
+    expect(desc).toContain('Keep at most 5 codex subagents running at once (agy subagents count separately).')
     expect(codexBackend.fallbackPrompt()).toContain('cc-codex-bridge error: the Codex bridge did not handle this turn')
   })
 })
