@@ -1,6 +1,8 @@
-import type { EngineInterface, ProcessSpawnChunk, Register, TurnStepChunk, TurnStepResult, TurnUsage } from 'claude-code'
+import type { Register, TurnUsage } from 'claude-code'
 import { commandInput, type CommandEvent, type MirroredCall, mirrorCommand, mirrorPatch, type PatchEvent } from './core/mirror'
 import { movedLast, pluginsAfter } from './core/order'
+import { controlSocket, helperArgv, post, Runner } from './core/runner'
+import type { $, HelperEvent, StepAnswer } from './core/types'
 import {
   AGENT_NAME,
   NAME_PREFIX,
@@ -28,11 +30,7 @@ import {
   type Usage,
 } from './backends/codex/report'
 
-type $ = EngineInterface
-type HelperEvent = { type: string; [key: string]: unknown }
-type StepAnswer = AsyncGenerator<TurnStepChunk, TurnStepResult | void>
-
-const HELPER = 'bin/codex-agent.mjs'
+const HELPER_REF = { helperPath: 'bin/codex-agent.mjs' }
 const CALL_PREFIX = 'toolu_codexbridge_'
 // The Claude tools a codex agent's transcript shows: codex's work mirrored as
 // Bash, Edit and Write, and its own reach to Claude through SendMessage,
@@ -47,98 +45,6 @@ const FALLBACK_PROMPT =
 
 // What the Agent call said that its loop does not: kept from `agent.spawn`.
 type SpawnFacts = { description: string; permissionMode?: string; cwd?: string; effort?: string }
-
-/**
- * A helper process running one codex turn. The agent's steps read it in
- * turn, each pulling the stream itself: a pull is the engine's call in
- * flight, so a long wait on codex costs no step its time budget.
- */
-class Runner {
-  private queue: HelperEvent[] = []
-  private buffer = ''
-  private pieces: AsyncIterator<ProcessSpawnChunk>
-  ready = false
-  ended = false
-  stderr = ''
-  thread: ThreadEvent | undefined
-
-  constructor(
-    private stream: ReturnType<EngineInterface['process']['spawn']>,
-    readonly socket: string,
-    private onReady: () => void,
-  ) {
-    this.pieces = (stream as AsyncIterable<ProcessSpawnChunk>)[Symbol.asyncIterator]()
-  }
-
-  private read(piece: ProcessSpawnChunk) {
-    if (piece.stream === 'stderr') {
-      this.stderr = (this.stderr + piece.text).slice(-2000)
-      return
-    }
-    this.buffer += piece.text
-    for (let nl = this.buffer.indexOf('\n'); nl >= 0; nl = this.buffer.indexOf('\n')) {
-      const line = this.buffer.slice(0, nl)
-      this.buffer = this.buffer.slice(nl + 1)
-      let event: HelperEvent
-      try {
-        event = JSON.parse(line)
-      } catch {
-        continue
-      }
-      if (event.type === 'ready') {
-        this.ready = true
-        this.onReady()
-      } else {
-        this.queue.push(event)
-      }
-    }
-  }
-
-  private async pull(signal: AbortSignal) {
-    let onAbort: () => void = () => undefined
-    const aborted = new Promise<never>((_, reject) => {
-      onAbort = () => reject(new Error('aborted'))
-      if (signal.aborted) reject(new Error('aborted'))
-      signal.addEventListener('abort', onAbort, { once: true })
-    })
-    aborted.catch(() => undefined)
-    try {
-      const pulled = await Promise.race([this.pieces.next(), aborted])
-      if (pulled.done) this.ended = true
-      else this.read(pulled.value)
-    } catch (err) {
-      if (signal.aborted) throw err
-      this.queue.push({ type: 'error', message: err instanceof Error ? err.message : String(err) })
-      this.ended = true
-    } finally {
-      signal.removeEventListener('abort', onAbort)
-    }
-  }
-
-  /** Every event so far, waiting for one when there is none; [] once the helper ended. */
-  async take(signal: AbortSignal): Promise<HelperEvent[]> {
-    while (this.queue.length === 0 && !this.ended) await this.pull(signal)
-    return this.queue.splice(0)
-  }
-
-  async takeMatching(match: (e: HelperEvent) => boolean, signal: AbortSignal): Promise<HelperEvent | undefined> {
-    for (;;) {
-      const index = this.queue.findIndex(match)
-      if (index >= 0) return this.queue.splice(index, 1)[0]
-      if (this.ended || this.queue.some(event => event.type === 'final' || event.type === 'error')) return undefined
-      await this.pull(signal)
-    }
-  }
-
-  putBack(events: HelperEvent[]) {
-    this.queue.unshift(...events)
-  }
-
-  stop() {
-    this.ended = true
-    void (this.stream as unknown as AsyncGenerator<unknown, unknown, unknown>).return(undefined)
-  }
-}
 
 // What a codex agent carries between its steps and turns.
 type AgentState = {
@@ -243,29 +149,6 @@ async function notice($: $, agentId: string, text: string) {
     .catch(() => undefined)
 }
 
-async function controlSocket($: $, agentId: string): Promise<string> {
-  const runtime = (await $.env.get('XDG_RUNTIME_DIR')) || '/tmp'
-  return `${runtime}/cc-codex-bridge/${agentId}.sock`
-}
-
-function helperArgv($: $): string[] {
-  return ['node', `${$.plugin.root}/${HELPER}`]
-}
-
-async function post($: $, socket: string, route: string, body: unknown): Promise<number> {
-  try {
-    const sent = await $.http.fetch(`http://cc-codex-bridge${route}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-      socketPath: socket,
-    })
-    return sent.status
-  } catch {
-    return 0
-  }
-}
-
 /** Hands Claude's message to the running codex turn, or keeps it for the next. */
 async function steer($: $, state: AgentState, text: string): Promise<'steered' | 'pending'> {
   const runner = state.runner
@@ -315,7 +198,7 @@ async function startRun($: $, options: Options, agentId: string, description: st
     controlSocket: socket,
     ...settings,
   }
-  const stream = $.process.spawn({ argv: helperArgv($), input: JSON.stringify(request), cwd: request.cwd })
+  const stream = $.process.spawn({ argv: helperArgv($, HELPER_REF), input: JSON.stringify(request), cwd: request.cwd })
   const runner: Runner = new Runner(stream, socket, () => {
     // Messages that came while the helper started: the turn takes them first.
     for (const text of state.pending.splice(0)) void steer($, state, text)
@@ -340,7 +223,7 @@ function addUsage(state: AgentState, last: Usage & { cacheWriteInputTokens?: num
   into.cache_read_input_tokens += last.cachedInputTokens
   into.cache_creation_input_tokens += last.cacheWriteInputTokens ?? 0
   into.output_tokens += last.outputTokens
-  into.model = state.runner?.thread?.model ?? into.model
+  into.model = (state.runner?.thread as ThreadEvent | undefined)?.model ?? into.model
   state.usage = into
 }
 
@@ -495,7 +378,7 @@ async function* streamRun(
 
     runner.stop()
     state.runner = undefined
-    const thread = runner.thread
+    const thread = runner.thread as ThreadEvent | undefined
     let report = final
       ? formatReport(final, thread)
       : `⚠ cc-codex-bridge could not run codex: ${failure ?? 'the helper ended without a result'}` +
@@ -730,7 +613,7 @@ export const register: Register = (on, rawOptions) => {
     const after = pluginsAfter(userSettings?.enabledPlugins ?? {}, $.plugin.name)
     const cwd = await $.session.cwd()
     const ask = async (op: string) => {
-      const ran = await $.process.run(helperArgv($), {
+      const ran = await $.process.run(helperArgv($, HELPER_REF), {
         stdin: JSON.stringify({ op, cwd, codexPath: options.codexPath || 'codex' }),
         timeoutMs: 60_000,
       })
