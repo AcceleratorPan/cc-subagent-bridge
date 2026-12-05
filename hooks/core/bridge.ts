@@ -377,8 +377,13 @@ async function* streamRun(
         (runner.stderr.trim() ? `\n\n${runner.stderr.trim()}` : '')
     if (state.carried) report = `${state.carried}\n\n---\n\n${report}`
 
+    if (final?.halt && state.pending.length > 0) {
+      const dropped = state.pending.splice(0).length
+      report += `\n\n(${dropped} queued message(s) from Claude were not run because ${adapter.label} stopped.)`
+    }
+
     // Messages that came as the turn ended run one more turn, in this same step.
-    if (final && state.pending.length > 0 && state.threadId) {
+    if (final && !final.halt && state.pending.length > 0 && state.threadId) {
       state.carried = report
       const input = state.pending.splice(0).join('\n\n')
       await startRun($, ctx, adapter, agentId, '', input, state)

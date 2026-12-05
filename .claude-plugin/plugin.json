@@ -47,6 +47,39 @@
       "title": "codex executable",
       "description": "Path to the codex CLI, or a name found on PATH.",
       "default": "codex"
+    },
+    "agyModel": {
+      "type": "string",
+      "title": "AGY default model",
+      "description": "Model for new agy subagent sessions. Empty: agy's own default. Claude can still pick one with `@agy model=...`.",
+      "default": ""
+    },
+    "agyEffort": {
+      "type": "string",
+      "title": "AGY default reasoning effort",
+      "description": "Effort for new agy sessions unless Claude passes one. inherit: agy's own default.",
+      "options": ["inherit", "low", "medium", "high", "xhigh"],
+      "default": "inherit"
+    },
+    "agySandbox": {
+      "type": "string",
+      "title": "AGY sandbox ceiling",
+      "description": "Upper bound on top of Claude's permission mode (plan -> read-only, bypassPermissions -> danger-full-access, otherwise workspace-write). follow-claude: no extra bound.",
+      "options": ["follow-claude", "read-only", "workspace-write", "danger-full-access"],
+      "default": "follow-claude"
+    },
+    "agyApproval": {
+      "type": "string",
+      "title": "AGY approvals ceiling",
+      "description": "How the bridge answers agy's permission requests, capped by Claude's permission mode and the sandbox. follow-claude: no extra bound.",
+      "options": ["follow-claude", "read-only", "workspace-auto", "never-prompt"],
+      "default": "follow-claude"
+    },
+    "agyPath": {
+      "type": "string",
+      "title": "agy executable",
+      "description": "Path to the agy CLI, or a name found on PATH.",
+      "default": "agy"
     }
   }
 }
