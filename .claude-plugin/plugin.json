@@ -75,6 +75,13 @@
       "options": ["follow-claude", "read-only", "workspace-auto", "never-prompt"],
       "default": "follow-claude"
     },
+    "agySteer": {
+      "type": "string",
+      "title": "AGY mid-turn steer behavior",
+      "description": "queue (default): wait for the running turn to finish before running queued SendMessage follow-ups. interrupt-and-resend: cancel the active turn and resend its original prompt combined with the new message.",
+      "options": ["queue", "interrupt-and-resend"],
+      "default": "queue"
+    },
     "agyPath": {
       "type": "string",
       "title": "agy executable",

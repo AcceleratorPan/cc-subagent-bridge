@@ -303,6 +303,70 @@ describe('agy-agent helper integration (fake-agy)', () => {
     }
   })
 
+  it('supports interrupt-and-resend preemptive /steer when steerMode is configured', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-preempt-'))
+    const storePath = path.join(tmp, 'store.json')
+    const socket = path.join(tmp, 'ctrl.sock')
+    const logFile = path.join(tmp, 'fake.jsonl')
+    try {
+      const child = spawn(process.execPath, [HELPER], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: makeEnv({ FAKE_AGY_SCENARIO: 'steer-preempt', FAKE_AGY_LOG: logFile }),
+      })
+      const events = []
+      let buf = ''
+      let sentSteer = false
+      const donePromise = new Promise((resolve, reject) => {
+        child.stdout.on('data', chunk => {
+          buf += chunk.toString('utf8')
+          for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+            const ev = JSON.parse(buf.slice(0, nl))
+            buf = buf.slice(nl + 1)
+            events.push(ev)
+            if (ev.type === 'command-start' && !sentSteer) {
+              sentSteer = true
+              postSocket(socket, '/steer', { text: 'Switch to fast check' }).then(r => {
+                assert.equal(r.status, 200)
+                assert.equal(r.body.preempting, true)
+              })
+            }
+          }
+        })
+        child.on('exit', code => resolve(code))
+        child.on('error', reject)
+      })
+      child.stdin.end(
+        JSON.stringify({
+          op: 'run',
+          agyPath: FAKE_AGY,
+          cwd: tmp,
+          storePath,
+          controlSocket: socket,
+          sandbox: 'workspace-write',
+          permission: 'workspace-auto',
+          steerMode: 'interrupt-and-resend',
+          input: 'Original long sleep task.',
+        }),
+      )
+      const code = await donePromise
+      assert.equal(code, 0)
+      assert.equal(sentSteer, true)
+      assert.equal(events.some(e => e.type === 'command' && e.status === 'failed' && e.output.includes('interrupted by mid-turn steer')), true)
+      assert.equal(events.some(e => e.type === 'steered' && e.text === 'Switch to fast check'), true)
+      const fin = events.find(e => e.type === 'final')
+      assert.equal(fin?.status, 'completed')
+      assert.equal(fin?.text, 'Redirected cleanly.')
+      const logs = readFakeLogs(logFile)
+      assert.equal(logs.some(l => l.event === 'rpc' && l.method === 'session/cancel'), true)
+      const prompts = logs.filter(l => l.event === 'prompt')
+      assert.equal(prompts.length, 2)
+      assert.match(prompts[1].prompt[0].text, /Original long sleep task\./)
+      assert.match(prompts[1].prompt[0].text, /Switch to fast check/)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
   it('sends session/cancel on SIGTERM, returns interrupted, and leaves no fake-agy process behind', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-sig-'))
     const storePath = path.join(tmp, 'store.json')

@@ -19,9 +19,13 @@ const FALLBACK_PROMPT =
 function describeAgent(rawOptions: Record<string, unknown>): string {
   const options = rawOptions as Options
   const show = (value: string | undefined, fallback: string) => (value && value !== 'inherit' ? value : fallback)
+  const steerDesc =
+    options.agySteer === 'interrupt-and-resend'
+      ? 'SendMessage while it runs cancels the active agy turn and restarts it with your new instructions (`interrupt-and-resend`).'
+      : 'A SendMessage sent while it runs cannot redirect the running turn; it is queued and runs as a follow-up turn of the same agy session right after the current one (to redirect, TaskStop it, then SendMessage).'
   return [
     'Delegates a task to Google Antigravity (agy): a separate coding agent working in this same project directory with its own context, which returns one self-contained report.',
-    'Use it as any subagent: give a complete brief. A SendMessage sent while it runs cannot redirect the running turn; it is queued and runs as a follow-up turn of the same agy session right after the current one (to redirect, TaskStop it, then SendMessage). After it finishes, SendMessage continues the same agy session. TaskStop interrupts it; it can SendMessage you too.',
+    `Use it as any subagent: give a complete brief. ${steerDesc} After it finishes, SendMessage continues the same agy session. TaskStop interrupts it; it can SendMessage you too.`,
     'Optional first line of the prompt: `@agy model=<agy model> name=<name> effort=<low|medium|high|xhigh> sandbox=<read-only|workspace-write> new`, each key optional.',
     `The agy session is named ${NAME_PREFIX}<name> (from \`name\`, else from the description); a \`name\` that already exists in this project resumes that session, and \`new\` starts a fresh one.`,
     "The Agent tool's `effort` sets agy's reasoning effort; its `model` is ignored.",
@@ -120,7 +124,7 @@ export const agyBackend: BackendAdapter = {
 
     const lines = [
       'cc-codex-bridge AGY settings (/config, conservative upper bounds on top of Claude permissionMode):',
-      `  agyModel ${option('agyModel')} · agyEffort ${option('agyEffort')} · agySandbox ${option('agySandbox', 'follow-claude')} · agyApproval ${option('agyApproval', 'follow-claude')}`,
+      `  agyModel ${option('agyModel')} · agyEffort ${option('agyEffort')} · agySandbox ${option('agySandbox', 'follow-claude')} · agyApproval ${option('agyApproval', 'follow-claude')} · agySteer ${option('agySteer', 'queue')}`,
       `agy subagent sessions in ${ctx.cwd}:`,
       ...(sessions.length
         ? sessions.map(s => `  ${s.name}  ${s.sessionId}  ${s.model ?? ''}  ${new Date(s.updatedAt * 1000).toLocaleString()}`)

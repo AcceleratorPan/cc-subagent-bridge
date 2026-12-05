@@ -328,6 +328,29 @@ rl.on('line', async line => {
         respond(id, { stopReason: 'end_turn', usage: { inputTokens: 50, cachedReadTokens: 0, cachedWriteTokens: 0, outputTokens: 5, thoughtTokens: 0 } })
         break
       }
+      if (scenario === 'steer-preempt') {
+        if (promptCount === 1) {
+          notify('session/update', {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'exec_slow_preempt',
+              kind: 'execute',
+              status: 'in_progress',
+              rawInput: { CommandLine: 'sleep 20' },
+              title: 'sleep 20',
+            },
+          })
+          break
+        }
+        notify('session/update', {
+          sessionId: sid,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Redirected cleanly.' } },
+        })
+        activePromptId = null
+        respond(id, { stopReason: 'end_turn', usage: { inputTokens: 70, cachedReadTokens: 10, cachedWriteTokens: 0, outputTokens: 12, thoughtTokens: 0 } })
+        break
+      }
       if (scenario === 'mcp-send-message') {
         const srv = storedMcpServers[0]
         if (!srv?.command) {

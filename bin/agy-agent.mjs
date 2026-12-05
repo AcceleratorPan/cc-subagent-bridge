@@ -19,6 +19,7 @@ import { claimName, find as findSession, findById as findSessionById, list as li
 
 const VERSION = '0.3.0'
 const USAGE_LIMIT = 1500
+const MAX_PREEMPTS = 5
 
 const emit = event => {
   try {
@@ -134,12 +135,14 @@ async function run(req) {
   const cwd = req.cwd || process.cwd()
   const sandbox = req.sandbox ?? 'workspace-write'
   const permission = req.permission ?? 'workspace-auto'
+  const steerMode = req.steerMode === 'interrupt-and-resend' ? 'interrupt-and-resend' : 'queue'
   const agyArgs = buildAgyArgs({ sandbox, permission })
 
   let sessionId
   let promptSent = false
   let finished = false
-  let cancelRequested = false
+  let userCancelRequested = false
+  let preempting = false
   let control
   let client
   let mapper
@@ -148,6 +151,7 @@ async function run(req) {
     resolvePromptDone = r
   })
   const early = []
+  const preemptiveSteers = []
   let callSeq = 0
   const pendingCalls = new Map()
 
@@ -159,7 +163,7 @@ async function run(req) {
   }
 
   const requestCancel = () => {
-    cancelRequested = true
+    userCancelRequested = true
     client?.cancelPendingServerRequests()
     cancelPendingCalls()
     if (sessionId && promptSent && !finished) {
@@ -194,11 +198,25 @@ async function run(req) {
       try {
         const data = JSON.parse(body || '{}')
         if (request.url === '/steer') {
-          if (finished || promptSent) {
-            return reply(409, { ok: false, reason: 'agy cannot take messages mid-turn' })
+          if (finished) {
+            return reply(409, { ok: false, reason: 'agy already finished' })
           }
-          early.push(String(data.text ?? ''))
-          return reply(202, { ok: true, queued: true })
+          const text = String(data.text ?? '')
+          if (!promptSent) {
+            early.push(text)
+            return reply(202, { ok: true, queued: true })
+          }
+          if (steerMode === 'interrupt-and-resend' && !userCancelRequested) {
+            preemptiveSteers.push(text)
+            if (!preempting) {
+              preempting = true
+              client?.cancelPendingServerRequests()
+              cancelPendingCalls('Preempted by new message from Claude')
+              client?.notify('session/cancel', { sessionId })
+            }
+            return reply(200, { ok: true, preempting: true })
+          }
+          return reply(409, { ok: false, reason: 'agy cannot take messages mid-turn' })
         }
         if (request.url === '/interrupt') {
           requestCancel()
@@ -253,7 +271,7 @@ async function run(req) {
         if (method !== 'session/request_permission') {
           return { error: { code: -32601, message: `cc-codex-bridge does not handle ${method}` } }
         }
-        if (cancelRequested) {
+        if (userCancelRequested || preempting) {
           return { result: { outcome: { outcome: 'cancelled' } } }
         }
         const rawToolCall = params?.toolCall ?? {}
@@ -354,7 +372,7 @@ async function run(req) {
       permission,
     })
 
-    if (cancelRequested) {
+    if (userCancelRequested) {
       finished = true
       emit({ type: 'final', status: 'interrupted', text: '', error: null, warnings: [], usage: null })
       return
@@ -363,20 +381,56 @@ async function run(req) {
     const earlyTexts = early.splice(0)
     for (const text of earlyTexts) emit({ type: 'steered', text })
 
-    const blocks = []
-    if (created && req.roleInstructions) blocks.push({ type: 'text', text: req.roleInstructions })
-    blocks.push({ type: 'text', text: req.input })
-    for (const text of earlyTexts) blocks.push({ type: 'text', text })
+    let currentBlocks = []
+    if (created && req.roleInstructions) currentBlocks.push({ type: 'text', text: req.roleInstructions })
+    currentBlocks.push({ type: 'text', text: req.input })
+    for (const text of earlyTexts) currentBlocks.push({ type: 'text', text })
 
-    promptSent = true
-    const promptRes = await client.request('session/prompt', { sessionId, prompt: blocks }, null)
+    const originalInput = [req.input, ...earlyTexts].filter(Boolean).join('\n\n')
+    let preemptCount = 0
+    let promptRes
+    let lastUsage = null
+    const totalUsage = {
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+    }
+
+    for (;;) {
+      promptSent = true
+      promptRes = await client.request('session/prompt', { sessionId, prompt: currentBlocks }, null)
+      const mappedUsage = mapUsage(promptRes?.usage)
+      if (mappedUsage) {
+        lastUsage = mappedUsage
+        emit({ type: 'usage', last: mappedUsage })
+        totalUsage.inputTokens += mappedUsage.inputTokens
+        totalUsage.cachedInputTokens += mappedUsage.cachedInputTokens
+        totalUsage.cacheWriteInputTokens += mappedUsage.cacheWriteInputTokens
+        totalUsage.outputTokens += mappedUsage.outputTokens
+        totalUsage.reasoningOutputTokens += mappedUsage.reasoningOutputTokens
+      }
+      if (preempting && !userCancelRequested && preemptiveSteers.length > 0 && preemptCount < MAX_PREEMPTS) {
+        preemptCount++
+        preempting = false
+        const steered = preemptiveSteers.splice(0)
+        for (const ev of mapper.flushInterruptedTools()) emit(ev)
+        for (const text of steered) emit({ type: 'steered', text })
+        const combined =
+          '[Interrupted and redirected by Claude mid-turn]\n\n' +
+          `Original task (interrupted before completion):\n${originalInput}\n\n` +
+          `New instruction from Claude:\n${steered.join('\n\n')}\n\n` +
+          'Continue in this same session, prioritizing the new instruction while keeping any relevant parts of the original task.'
+        currentBlocks = [{ type: 'text', text: combined }]
+        continue
+      }
+      break
+    }
     finished = true
 
     const fin = mapper.finish()
     for (const ev of fin.events) emit(ev)
-
-    const mappedUsage = mapUsage(promptRes?.usage)
-    if (mappedUsage) emit({ type: 'usage', last: mappedUsage })
 
     const stopReason = promptRes?.stopReason
     let status = 'completed'
@@ -391,13 +445,13 @@ async function run(req) {
       warnings.push(`⚠ agy stopped early: ${stopReason}`)
     }
 
-    emit({ type: 'final', status, text: fin.text, error, warnings, usage: mappedUsage })
+    emit({ type: 'final', status, text: fin.text, error, warnings, usage: lastUsage ? totalUsage : null })
   } catch (err) {
     finished = true
     const fin = mapper ? mapper.finish() : { events: [], text: '', warnings: [] }
     for (const ev of fin.events) emit(ev)
 
-    if (cancelRequested) {
+    if (userCancelRequested) {
       emit({ type: 'final', status: 'interrupted', text: fin.text, error: null, warnings: fin.warnings, usage: null })
     } else {
       const classified = classifyError(err, client?.stderr ?? '')

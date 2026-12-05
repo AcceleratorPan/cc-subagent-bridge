@@ -46,7 +46,7 @@ describe('agy resolveSettings matrix', () => {
         directive: {},
         permissionMode: 'bypassPermissions',
       }),
-    ).toEqual({ sandbox: 'workspace-write', permission: 'workspace-auto' })
+    ).toEqual({ sandbox: 'workspace-write', permission: 'workspace-auto', steerMode: 'queue' })
 
     // directive sandbox=read-only forces permission=read-only even under bypassPermissions + never-prompt
     expect(
@@ -55,7 +55,7 @@ describe('agy resolveSettings matrix', () => {
         directive: { sandbox: 'read-only' },
         permissionMode: 'bypassPermissions',
       }),
-    ).toEqual({ sandbox: 'read-only', permission: 'read-only' })
+    ).toEqual({ sandbox: 'read-only', permission: 'read-only', steerMode: 'queue' })
 
     // plan mode cannot be widened by agySandbox=danger-full-access or agyApproval=never-prompt
     expect(
@@ -64,7 +64,7 @@ describe('agy resolveSettings matrix', () => {
         directive: { sandbox: 'workspace-write' },
         permissionMode: 'plan',
       }),
-    ).toEqual({ sandbox: 'read-only', permission: 'read-only' })
+    ).toEqual({ sandbox: 'read-only', permission: 'read-only', steerMode: 'queue' })
 
     // default mode + agyApproval=read-only keeps sandbox workspace-write but caps permission at read-only
     expect(
@@ -73,7 +73,7 @@ describe('agy resolveSettings matrix', () => {
         directive: {},
         permissionMode: 'default',
       }),
-    ).toEqual({ sandbox: 'workspace-write', permission: 'read-only' })
+    ).toEqual({ sandbox: 'workspace-write', permission: 'read-only', steerMode: 'queue' })
 
     // bypassPermissions + follow-claude yields danger-full-access + never-prompt
     expect(
@@ -82,7 +82,14 @@ describe('agy resolveSettings matrix', () => {
         directive: {},
         permissionMode: 'bypassPermissions',
       }),
-    ).toEqual({ sandbox: 'danger-full-access', permission: 'never-prompt' })
+    ).toEqual({ sandbox: 'danger-full-access', permission: 'never-prompt', steerMode: 'queue' })
+
+    expect(
+      resolveSettings({
+        options: { agySteer: 'interrupt-and-resend' },
+        directive: {},
+      }).steerMode,
+    ).toBe('interrupt-and-resend')
   })
 
   test('resolves model and effort (including lower/higher steps and dropping ultra/max)', () => {
@@ -95,6 +102,7 @@ describe('agy resolveSettings matrix', () => {
     ).toEqual({
       sandbox: 'workspace-write',
       permission: 'workspace-auto',
+      steerMode: 'queue',
       defaultModel: 'gemini-4-neon',
       defaultEffort: 'medium',
       effortStep: -1,

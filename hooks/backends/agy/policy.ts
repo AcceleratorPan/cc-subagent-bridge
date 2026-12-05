@@ -8,6 +8,7 @@ export const EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const
 export type Effort = (typeof EFFORTS)[number]
 export type Sandbox = 'read-only' | 'workspace-write' | 'danger-full-access'
 export type Permission = 'read-only' | 'workspace-auto' | 'never-prompt'
+export type SteerMode = 'queue' | 'interrupt-and-resend'
 
 export type Directive = {
   model?: string
@@ -22,6 +23,7 @@ export type Options = {
   agyEffort?: string
   agySandbox?: string
   agyApproval?: string
+  agySteer?: string
   agyPath?: string
 }
 
@@ -33,6 +35,7 @@ export type AgyRunSettings = {
   defaultEffort?: Effort
   sandbox: Sandbox
   permission: Permission
+  steerMode: SteerMode
 }
 
 const SANDBOX_ORDER: readonly Sandbox[] = ['read-only', 'workspace-write', 'danger-full-access']
@@ -134,8 +137,9 @@ export function resolveSettings(input: {
       ? (options.agyApproval as Permission)
       : undefined
   const permission = minOrdered(PERMISSION_ORDER, base.permission, optApproval, sandboxCap(sandbox))
+  const steerMode: SteerMode = options.agySteer === 'interrupt-and-resend' ? 'interrupt-and-resend' : 'queue'
 
-  const settings: AgyRunSettings = { sandbox, permission }
+  const settings: AgyRunSettings = { sandbox, permission, steerMode }
 
   if (directive.model) settings.model = directive.model
   else if (isSet(options.agyModel)) settings.defaultModel = options.agyModel!.trim()

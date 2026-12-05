@@ -215,6 +215,26 @@ export class AcpMapper {
     }
   }
 
+  flushInterruptedTools() {
+    const events = []
+    this.flushText(events)
+    for (const entry of this.calls.values()) {
+      if (entry.kind === 'execute' && entry.startEmitted && !entry.done) {
+        entry.done = true
+        events.push({
+          type: 'command',
+          id: entry.toolCallId,
+          command: extractCommand(entry),
+          output: '(interrupted by mid-turn steer)',
+          exitCode: null,
+          status: 'failed',
+          durationMs: null,
+        })
+      }
+    }
+    return events
+  }
+
   finish() {
     const events = []
     const warnings = []

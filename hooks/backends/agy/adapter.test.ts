@@ -39,6 +39,7 @@ describe('agyBackend.buildRunRequest', () => {
       effort: 'high',
       sandbox: 'workspace-write',
       permission: 'workspace-auto',
+      steerMode: 'queue',
     })
     expect('argv' in req).toBe(false)
     expect('args' in req).toBe(false)
@@ -101,6 +102,9 @@ describe('agyBackend.describeAgent & threadNotice & runCommand', () => {
     expect(desc).not.toContain('xhigh|max')
     expect(agyBackend.agentTools).toContain('SendMessage')
     expect(agyBackend.outboundTools).toEqual({ send_message: 'SendMessage' })
+
+    const preemptDesc = agyBackend.describeAgent({ agySteer: 'interrupt-and-resend' })
+    expect(preemptDesc).toContain('interrupt-and-resend')
   })
 
   test('threadNotice formats agy session summary', () => {
@@ -123,6 +127,7 @@ describe('agyBackend.describeAgent & threadNotice & runCommand', () => {
           ? [{ type: 'sessions', data: [{ sessionId: 's1', name: 'claude-subagent-a', model: 'gemini-4-neon', updatedAt: 1700000000 }] }]
           : [{ type: 'usage', text: 'Gemini Models\tWeekly\t80%' }],
     })
+    expect(ok.text).toContain('agySteer queue')
     expect(ok.text).toContain('claude-subagent-a  s1  gemini-4-neon')
     expect(ok.text).toContain('Gemini Models\tWeekly\t80%')
 
