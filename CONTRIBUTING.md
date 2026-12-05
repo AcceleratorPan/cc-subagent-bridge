@@ -37,7 +37,7 @@ claude plugin test .
 node --check bin/codex-agent.mjs
 ```
 
-The unit tests live next to the code they test (`hooks/lib/*.test.ts`). Put new logic that does not need Claude Code or codex in `hooks/lib/` and test it there; keep `hooks/register.ts` to wiring.
+The unit tests live next to the code they test (`hooks/**/*.test.ts`). Put backend-agnostic logic in `hooks/core/`, backend-specific logic in `hooks/backends/<id>/`, and keep `hooks/register.ts` to wiring.
 
 The tests cannot cover the parts that talk to a real Claude Code session and a real `codex app-server`. For changes there, also try it by hand in a scratch directory:
 

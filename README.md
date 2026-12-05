@@ -247,7 +247,7 @@ Check and test it. There is no build step or `npm install`; Claude Code runs the
 
 ```sh
 claude plugin validate .      # check the manifests and the hooks module
-claude plugin test .          # run hooks/lib/*.test.ts
+claude plugin test .          # run hooks/**/*.test.ts
 node --check bin/codex-agent.mjs
 ```
 
@@ -255,11 +255,16 @@ Layout:
 
 | Path | What it does |
 |---|---|
-| `hooks/register.ts` | Hook wiring: registers the agent type and `/codex`. It handles the `turn.step` takeover, answers mirrored tool calls (`tool.call`), delivers messages (`session.send`) and collects spawn options (`agent.spawn`) |
-| `hooks/lib/policy.ts` | The `@codex` directive, session names, settings precedence and permission mapping |
-| `hooks/lib/step.ts` | Decides the next step from the subagent's transcript; formats reports |
-| `hooks/lib/order.ts` | The plugin order check and the `/codex order` rewrite |
-| `hooks/lib/mirror.ts` | Turns codex commands and file changes into Bash / Edit / Write calls and their results |
+| `hooks/register.ts` | Thin entry point wiring `hooks/core/bridge.ts` with the codex backend adapter |
+| `hooks/core/bridge.ts` | Generic hook wiring: agent registration, `turn.step` takeover, mirrored tool answers (`tool.call`), message delivery (`session.send`), and spawn facts (`agent.spawn`) |
+| `hooks/core/runner.ts` | Helper subprocess stream reader (`Runner`), control Unix socket path, and HTTP helper |
+| `hooks/core/mirror.ts` | Turns backend commands and file changes into Bash / Edit / Write calls and their results |
+| `hooks/core/step.ts` | Decides the next step from the subagent's transcript |
+| `hooks/core/order.ts` | The plugin order check and the `/codex order` rewrite |
+| `hooks/core/types.ts` | `BackendAdapter` interface and shared bridge contracts |
+| `hooks/backends/codex/adapter.ts` | Codex backend adapter (`@codex`, request builder, notices, `/codex`) |
+| `hooks/backends/codex/policy.ts` | The `@codex` directive, session names, settings precedence and permission mapping |
+| `hooks/backends/codex/report.ts` | Codex report formatting and `[cc-codex-bridge]` thread-line parsing |
 | `bin/codex-agent.mjs` | Node helper that drives `codex app-server`: `run` / `list` / `config` operations, with `/steer`, `/tool-result` and `/interrupt` on a Unix socket |
 
 ## Contributing

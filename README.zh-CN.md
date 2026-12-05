@@ -247,7 +247,7 @@ claude --plugin-dir ./cc-codex-bridge
 
 ```sh
 claude plugin validate .      # 校验清单和钩子模块
-claude plugin test .          # 运行 hooks/lib/*.test.ts
+claude plugin test .          # 运行 hooks/**/*.test.ts
 node --check bin/codex-agent.mjs
 ```
 
@@ -255,11 +255,16 @@ node --check bin/codex-agent.mjs
 
 | 路径 | 作用 |
 |---|---|
-| `hooks/register.ts` | 钩子接线：注册 agent 类型和 `/codex`；处理 `turn.step` 接管、镜像工具调用的应答（`tool.call`）、消息投递（`session.send`）和启动参数采集（`agent.spawn`） |
-| `hooks/lib/policy.ts` | `@codex` 指令、会话名、设置优先级、权限映射 |
-| `hooks/lib/step.ts` | 从子智能体记录判断下一步该做什么；报告格式 |
-| `hooks/lib/order.ts` | 插件顺序检查和 `/codex order` 的改写 |
-| `hooks/lib/mirror.ts` | 把 codex 的命令和文件改动换成对应的 Bash / Edit / Write 调用及其结果 |
+| `hooks/register.ts` | 薄入口：把 `hooks/core/bridge.ts` 和 codex 后端适配器拼在一起 |
+| `hooks/core/bridge.ts` | 通用钩子接线：注册 agent、接管 `turn.step`、应答镜像工具调用（`tool.call`）、投递消息（`session.send`）、采集启动参数（`agent.spawn`） |
+| `hooks/core/runner.ts` | helper 子进程流读取器（`Runner`）、控制 Unix socket 路径与 HTTP 调用 |
+| `hooks/core/mirror.ts` | 把后端的命令和文件改动换成对应的 Bash / Edit / Write 调用及其结果 |
+| `hooks/core/step.ts` | 从子智能体记录判断下一步该做什么 |
+| `hooks/core/order.ts` | 插件顺序检查和 `/codex order` 的改写 |
+| `hooks/core/types.ts` | `BackendAdapter` 接口与共享契约类型 |
+| `hooks/backends/codex/adapter.ts` | Codex 后端适配器（`@codex`、请求构造、状态通知、`/codex`） |
+| `hooks/backends/codex/policy.ts` | `@codex` 指令、会话名、设置优先级、权限映射 |
+| `hooks/backends/codex/report.ts` | Codex 报告格式化与 `[cc-codex-bridge]` 尾行解析 |
 | `bin/codex-agent.mjs` | 驱动 `codex app-server` 的 Node helper：提供 `run` / `list` / `config` 三个操作，并在 Unix socket 上提供 `/steer`、`/tool-result` 和 `/interrupt` |
 
 ## 参与贡献
