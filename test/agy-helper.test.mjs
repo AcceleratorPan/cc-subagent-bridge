@@ -574,4 +574,43 @@ describe('agy-agent helper integration (fake-agy)', () => {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('omits redundant effort on compound model IDs unless an explicit effort override is set', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-compound-'))
+    const storePath = path.join(tmp, 'store.json')
+    try {
+      const noEffortRes = await runHelper({
+        op: 'run',
+        agyPath: FAKE_AGY,
+        cwd: tmp,
+        storePath,
+        sandbox: 'workspace-write',
+        permission: 'workspace-auto',
+        model: 'gemini-4-carbon-low',
+        input: 'Compound model without effort.',
+      })
+      assert.equal(noEffortRes.code, 0)
+      const t1 = noEffortRes.events.find(e => e.type === 'thread')
+      assert.equal(t1?.model, 'gemini-4-carbon-low')
+      assert.equal(t1?.effort, null)
+
+      const withEffortRes = await runHelper({
+        op: 'run',
+        agyPath: FAKE_AGY,
+        cwd: tmp,
+        storePath,
+        sandbox: 'workspace-write',
+        permission: 'workspace-auto',
+        model: 'gemini-4-carbon-low',
+        effort: 'xhigh',
+        input: 'Compound model with explicit effort.',
+      })
+      assert.equal(withEffortRes.code, 0)
+      const t2 = withEffortRes.events.find(e => e.type === 'thread')
+      assert.equal(t2?.model, 'gemini-4-carbon-low')
+      assert.equal(t2?.effort, 'xhigh')
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

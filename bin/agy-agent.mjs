@@ -17,7 +17,7 @@ import { AcpMapper } from './agy/mapper.mjs'
 import { decidePermission } from './agy/permission.mjs'
 import { claimName, find as findSession, findById as findSessionById, list as listSessions, remove as removeSession, touch as touchSession } from './agy/session-store.mjs'
 
-const VERSION = '0.3.0'
+const VERSION = '0.4.0'
 const USAGE_LIMIT = 1500
 const MAX_PREEMPTS = 5
 
@@ -125,6 +125,15 @@ async function applySessionConfig(client, sessionId, openRes, req, created, stor
         emit({ type: 'note', text: `agy could not switch to plan mode: ${modeErr.message}` })
       }
     }
+  }
+
+  const effortApplied = Boolean(explicitEffort || stepEffort || (!usedCompoundModel && defaultEffort))
+  if (
+    effectiveEffort &&
+    effectiveModel &&
+    ((usedCompoundModel && !effortApplied) || effectiveModel.toLowerCase().endsWith(`-${String(effectiveEffort).toLowerCase()}`))
+  ) {
+    effectiveEffort = null
   }
 
   return { effectiveModel, effectiveEffort }

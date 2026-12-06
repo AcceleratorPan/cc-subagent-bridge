@@ -94,7 +94,7 @@ rl.on('line', async line => {
         result: {
           protocolVersion: params?.protocolVersion || '2025-11-25',
           capabilities: { tools: {} },
-          serverInfo: { name: 'cc-bridge', version: '0.3.0' },
+          serverInfo: { name: 'cc-bridge', version: '0.4.0' },
         },
       })
       break

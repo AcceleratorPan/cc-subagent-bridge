@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-06
+
+### Added
+
+- **Google Antigravity (`agy`) subagent backend (`cc-codex-bridge:agy`)**: drives `agy acp --stdio` (ACP JSON-RPC 2.0) alongside Codex, with `@agy` prompt directives (`model`, `name`, `effort`, `sandbox`, `new`), native `Bash` / `Edit` / `Write` mirroring, unified diff conversion, and `/agy` + `/agy order` commands.
+- **Conservative upper-bound configuration**: six `agy*` settings (`agyModel`, `agyEffort`, `agySandbox`, `agyApproval`, `agySteer`, `agyPath`) layered with `min` semantics on top of Claude's `permissionMode`.
+- **AGY → Claude `SendMessage`**: local stdio MCP bridge server ([`bin/agy/mcp-bridge-server.mjs`](bin/agy/mcp-bridge-server.mjs)) injected via ACP `mcpServers`, exposing only `send_message` over the helper control socket.
+- **Mid-turn steer modes (`agySteer`)**: defaults to `queue` (follow-up turn after current completion, merged with `---`) with optional `interrupt-and-resend` preemption (`session/cancel` + combined resend).
+- **1x billing tier & safety guardrails**: strict `--agent` / `-agent` argv rejection, no custom `.agents/agents/*` profiles, immediate `halt` (zero retries, no ACP `authenticate`) on 429/quota or auth errors, `*_once`-only permission replies, and locked atomic session index (`agy-sessions.json`).
+
+### Changed
+
+- Extracted a shared multi-backend plugin core (`hooks/core/{bridge,runner,mirror,step,order,types}.ts`) and isolated backend adapters under `hooks/backends/{codex,agy}/` with zero changes to `bin/codex-agent.mjs` and zero regressions to Codex.
+- Documented the 5-subagent concurrency guidance for both Codex and AGY backends.
+
+### Fixed
+
+- Preserved AGY session name and selected model across `SendMessage` and `name=` resumptions even when newly spawned `agy acp` processes initialize with global defaults.
+- Omitted redundant default `thought_level` suffixes from `[cc-agy-bridge]` footers and `/thread` notices when using compound AGY model IDs without an explicit effort override.
+
 ## [0.3.0] - 2026-10-25
 
 ### Changed
@@ -65,7 +85,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Reports are delivered with or without SubagentHandback.
 - The `/codex` command, plugin settings in `/config`, and a marketplace manifest.
 
-[0.3.0]: https://github.com/jialelin2007/cc-codex-bridge/compare/7521856...HEAD
+[0.4.0]: https://github.com/jialelin2007/cc-codex-bridge/compare/cc-codex-bridge--v0.3.0...HEAD
+[0.3.0]: https://github.com/jialelin2007/cc-codex-bridge/compare/7521856...cc-codex-bridge--v0.3.0
 [0.2.3]: https://github.com/jialelin2007/cc-codex-bridge/compare/16d8548...7521856
 [0.2.2]: https://github.com/jialelin2007/cc-codex-bridge/compare/52b4d36...16d8548
 [0.2.1]: https://github.com/jialelin2007/cc-codex-bridge/compare/d8e292e...52b4d36
