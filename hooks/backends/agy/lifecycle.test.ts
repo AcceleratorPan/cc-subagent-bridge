@@ -24,7 +24,7 @@ function deferred() {
   return { promise, resolve }
 }
 
-function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, files?: Map<string, string>) {
+function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, files?: Map<string, string>, fileApi: 'full' | 'no-rename' | 'no-remove' = 'full') {
   const handlers = new Map<string, (...args: any[]) => any>()
   register(((name: string, ...args: any[]) => {
     handlers.set(name, args.at(-1))
@@ -102,13 +102,14 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, 
         return files.get(path)
       },
       write: async (path: string, text: string) => { files.set(path, text) },
-      rename: async (from: string, to: string) => {
+      ...(fileApi !== 'no-rename' && { rename: async (from: string, to: string) => {
         if (fileFailures.has(to)) throw new Error(fileFailures.get(to))
+        if (!files.has(from)) throw new Error(`test: $.fs.rename(${from}) failed: ENOENT`)
         files.set(to, files.get(from)!)
         files.delete(from)
         fileWrites.push(to)
-      },
-      remove: async (path: string) => { files.delete(path) },
+      } }),
+      ...(fileApi === 'full' && { remove: async (path: string) => { files.delete(path) } }),
     } }),
     http: {
       fetch: async (url: string, params: { body: string }) => {
@@ -590,24 +591,30 @@ test('helper deferred instructions precede Core deferred instructions, and unkno
   expect(host.requests.map(({ input }) => input)).toEqual(['Summarize.', 'Helper deferred.\n\nCore deferred.'])
 })
 
-test('unchanged continuation metadata and reports are written once and replayed without transcript history', async () => {
-  const store = new Map<string, unknown>()
-  const first = bridge(store)
-  await first.spawn('a', '@agy sandbox=read-only\nSummarize.')
-  const report = await first.turn('a')
-  expect(first.storeWrites.length).toBe(2)
+for (const missing of ['hookEnv', 'no-rename', 'no-remove'] as const) {
+  test(`legacy store saves and restores session metadata and reports when file APIs are incomplete (${missing})`, async () => {
+    const store = new Map<string, unknown>()
+    const files = missing === 'hookEnv' ? undefined : new Map<string, string>()
+    const boot = () => bridge(store, false, files, missing === 'hookEnv' ? 'full' : missing)
+    const first = boot()
+    await first.spawn('a', '@agy sandbox=read-only\nSummarize.')
+    const report = await first.turn('a')
+    expect(report).toContain('Done')
+    expect(first.storeWrites.length).toBe(2)
 
-  const restored = bridge(store)
-  await restored.spawn('a', 'Continue.')
-  expect(await restored.turn('a')).toBe(report)
-  expect(restored.storeWrites.length).toBe(0)
-  expect(restored.requests[0]?.sandbox).toBe('read-only')
+    const restored = boot()
+    await restored.spawn('a', 'Continue.')
+    expect(await restored.turn('a')).toBe(report)
+    expect(restored.requests[0]).toMatchObject({ sessionId: 'session-1', sandbox: 'read-only', permission: 'read-only' })
+    expect(restored.storeWrites.length).toBe(0)
 
-  const replay = bridge(store)
-  await replay.spawn('a', '[handback-request]')
-  expect(await replay.turn('a')).toBe(report)
-  expect(replay.requests.length).toBe(0)
-})
+    const replay = boot()
+    await replay.spawn('a', '[handback-request]')
+    expect(await replay.turn('a')).toBe(report)
+    expect(replay.requests.length).toBe(0)
+    expect(files?.size ?? 0).toBe(0)
+  })
+}
 
 test('a full legacy store leaves new file-backed agents usable and old reports remain available after partial migration', async () => {
   const oldReport = 'Old copy.\n\n[cc-subagent-bridge] agy session claude-subagent-a · sessionId expired'

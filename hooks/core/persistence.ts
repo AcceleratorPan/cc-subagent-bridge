@@ -18,19 +18,29 @@ export type SavedAgent = {
 
 export async function dataDirectory($: $) {
   try {
-    return (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA
+    const directory = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA
+    if (!directory) return
+    // Some hosts expose hookEnv before rename and remove. Probe before writing a temp file.
+    const probe = `${directory}/agents/.probe-${crypto.randomUUID()}`
+    await $.fs.rename(probe, `${probe}.dst`).catch(ignoreMissingFile)
+    await $.fs.remove(probe).catch(ignoreMissingFile)
+    return directory
   } catch (err) {
-    if (err instanceof TypeError && /^\$\.process\.hookEnv is not a function(?:\.|$)/.test(err.message)) return
+    if (err instanceof TypeError && /^\$\.(?:process\.hookEnv|fs\.(?:rename|remove)) is not a function(?:\.|$)/.test(err.message)) return
     throw err
   }
+}
+
+function ignoreMissingFile(err: unknown) {
+  // HooksError can expose the host errno only in its message.
+  if (!(err instanceof Error) || (!('code' in err && err.code === 'ENOENT') && !err.message.endsWith(' failed: ENOENT'))) throw err
 }
 
 async function optionalFile($: $, path: string) {
   try {
     return await $.fs.read(path)
   } catch (err) {
-    // HooksError can expose the host errno only in its message.
-    if (!(err instanceof Error) || (!('code' in err && err.code === 'ENOENT') && !err.message.endsWith(' failed: ENOENT'))) throw err
+    ignoreMissingFile(err)
   }
 }
 
@@ -40,7 +50,11 @@ async function replaceFile($: $, path: string, text: string) {
     await $.fs.write(temp, text)
     await $.fs.rename(temp, path)
   } catch (err) {
-    await $.fs.remove(temp).catch(() => undefined)
+    try {
+      await $.fs.remove(temp)
+    } catch {
+      // Preserve the original write or rename error even if cleanup throws synchronously.
+    }
     throw err
   }
 }
