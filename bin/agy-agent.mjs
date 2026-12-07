@@ -18,8 +18,8 @@ import { claimName, find as findSession, findById as findSessionById, list as li
 import { emit, listenControl, readStdin, steerWarnings } from './bridge-io.mjs'
 import { createQuestions } from './bridge-questions.mjs'
 import { BRIDGE_MCP_SERVER } from './bridge-tools.mjs'
+import { VERSION } from './bridge-version.mjs'
 
-const VERSION = '0.4.1'
 const USAGE_LIMIT = 1500
 const MAX_PREEMPTS = 5
 const CANCEL_GRACE_MS = 4000

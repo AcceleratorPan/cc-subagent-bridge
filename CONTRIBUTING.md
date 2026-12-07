@@ -60,7 +60,7 @@ Say in the pull request what you tried.
 
 The maintainer cuts releases:
 
-1. Bump `version` in `.claude-plugin/plugin.json`, `VERSION` in `bin/codex-agent.mjs` and `bin/agy-agent.mjs`, and `serverInfo.version` in `bin/agy/mcp-bridge-server.mjs`.
+1. Bump `version` in `.claude-plugin/plugin.json`.
 2. Move the changelog entries under the new version.
 3. After merging, tag the release with `claude plugin tag --push`, which creates `cc-subagent-bridge--v<version>`, and publish a GitHub release from the tag.
 

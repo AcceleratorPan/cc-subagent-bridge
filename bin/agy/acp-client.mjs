@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
+import { watchChildTransport } from '../bridge-io.mjs'
 import { assertNoAgentFlag } from './args.mjs'
 
 export class AcpClient {
@@ -10,9 +11,7 @@ export class AcpClient {
     this.pendingServerRequests = new Map()
     this.onNotification = onNotification
     this.onRequest = onRequest
-    this.stderr = ''
     this.closed = false
-    this.fatalError = null
 
     this.child = spawn(agyPath, safeArgs, {
       cwd,
@@ -28,37 +27,12 @@ export class AcpClient {
     }
     process.on('exit', this.onExitHook)
 
-    this.child.stderr.setEncoding('utf8').on('data', chunk => {
-      this.stderr = (this.stderr + chunk).slice(-4000)
+    watchChildTransport(this, {
+      pipeError: detail => Object.assign(new Error(detail), { stderrTail: this.stderr, transportClosed: true }),
+      exitError: (code, signal) => Object.assign(new Error(`agy acp exited (${signal ?? code})`), {
+        exitCode: code, signal, stderrTail: this.stderr,
+      }),
     })
-
-    let pipeTimer
-    let disconnect
-    this.disconnected = new Promise(resolve => { disconnect = resolve })
-    const rejectAll = err => {
-      if (this.fatalError) return
-      clearTimeout(pipeTimer)
-      this.fatalError = err
-      for (const { timer, reject } of this.pending.values()) {
-        if (timer) clearTimeout(timer)
-        reject(this.fatalError)
-      }
-      this.pending.clear()
-      disconnect()
-    }
-    const rejectExit = (code, signal) => rejectAll(Object.assign(
-      new Error(`agy acp exited (${signal ?? code})`),
-      { exitCode: code, signal, stderrTail: this.stderr },
-    ))
-    this.failPipe = detail => {
-      if (this.fatalError || pipeTimer) return
-      // Drain stderr on exit, but bound the wait if a process still holds a pipe open.
-      pipeTimer = setTimeout(() => {
-        const { exitCode, signalCode } = this.child
-        if (exitCode !== null || signalCode !== null) rejectExit(exitCode, signalCode)
-        else rejectAll(Object.assign(new Error(detail), { stderrTail: this.stderr, transportClosed: true }))
-      }, 50).unref()
-    }
     this.child.stdin.on('error', err => this.failPipe(err.message))
 
     this.exited = new Promise(resolve => {
@@ -67,16 +41,13 @@ export class AcpClient {
         this.failPipe('agy acp exited')
         resolve({ code, signal })
       })
-      this.child.on('error', err => {
-        rejectAll(err)
+      this.child.on('error', () => {
         if (!this.child.pid) {
           process.removeListener('exit', this.onExitHook)
           resolve()
         }
       })
     })
-    this.child.once('close', rejectExit)
-
     this.rl = createInterface({ input: this.child.stdout })
     this.rl.on('line', line => this.onLine(line))
     this.rl.on('close', () => {

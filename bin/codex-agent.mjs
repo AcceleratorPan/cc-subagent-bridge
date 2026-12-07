@@ -18,11 +18,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { emit, listenControl, readStdin, steerWarnings, truncateCommandOutput, withDirLock } from './bridge-io.mjs'
+import { emit, listenControl, readStdin, steerWarnings, truncateCommandOutput, watchChildTransport, withDirLock } from './bridge-io.mjs'
 import { createQuestions } from './bridge-questions.mjs'
 import { SEND_MESSAGE_TOOL } from './bridge-tools.mjs'
+import { VERSION } from './bridge-version.mjs'
 
-const VERSION = '0.4.1'
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 const NOTE_LIMIT = 600
 const CANCELLED_QUESTION = Symbol('cancelled question')
@@ -44,44 +44,19 @@ class AppServer {
     this.pending = new Map()
     this.listeners = new Set()
     this.onRequest = onRequest ?? answerServerRequest
-    this.fatalError = null
     this.child = spawn(codexPath, ['app-server'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] })
-    this.stderr = ''
-    this.child.stderr.setEncoding('utf8').on('data', d => {
-      this.stderr = (this.stderr + d).slice(-4000)
-    })
-    let disconnect
-    let pipeTimer
-    this.disconnected = new Promise(resolve => { disconnect = resolve })
-    const rejectPending = err => {
-      if (this.fatalError) return
-      clearTimeout(pipeTimer)
-      this.fatalError = err
-      disconnect(err)
-      for (const { reject } of this.pending.values()) reject(this.fatalError)
-      this.pending.clear()
-    }
     const pipeError = detail => new Error(`codex app-server ${detail}: ${clip(this.stderr, 400)}`)
-    this.failPipe = detail => {
-      if (this.fatalError || pipeTimer) return
-      // Let normal process close drain stderr, but handle a live child with a lost pipe.
-      pipeTimer = setTimeout(() => {
-        const status = this.child.signalCode ?? this.child.exitCode
-        rejectPending(pipeError(status === null ? detail : `exited (${status})`))
-      }, 50).unref()
-    }
+    watchChildTransport(this, { pipeError, exitError: (code, signal) => pipeError(`exited (${signal ?? code})`) })
     this.child.stdin.on('error', err => this.failPipe(`stdin write failed (${err.message})`))
     this.exited = new Promise(resolve => {
       this.child.once('exit', (code, signal) => {
         resolve()
         this.failPipe(`exited (${signal ?? code})`)
       })
-      this.child.on('error', err => {
-        rejectPending(err)
+      this.child.on('error', () => {
         if (!this.child.pid) resolve()
       })
     })
-    this.child.once('close', (code, signal) => rejectPending(pipeError(`exited (${signal ?? code})`)))
     const stdout = createInterface({ input: this.child.stdout })
     stdout.on('line', line => this.onLine(line))
     stdout.once('close', () => this.failPipe('closed stdout unexpectedly'))

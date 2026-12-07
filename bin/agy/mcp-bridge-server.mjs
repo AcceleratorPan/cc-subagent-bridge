@@ -6,6 +6,7 @@ import http from 'node:http'
 import { createInterface } from 'node:readline'
 import { emit as send } from '../bridge-io.mjs'
 import { BRIDGE_MCP_SERVER, SEND_MESSAGE_TOOL } from '../bridge-tools.mjs'
+import { VERSION } from '../bridge-version.mjs'
 
 function parseSocketArg(argv) {
   const idx = argv.indexOf('--socket')
@@ -77,7 +78,7 @@ rl.on('line', async line => {
         result: {
           protocolVersion: params?.protocolVersion || '2025-11-25',
           capabilities: { tools: {} },
-          serverInfo: { name: BRIDGE_MCP_SERVER, version: '0.4.1' },
+          serverInfo: { name: BRIDGE_MCP_SERVER, version: VERSION },
         },
       })
       break

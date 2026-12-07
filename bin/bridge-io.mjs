@@ -4,6 +4,42 @@ import http from 'node:http'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
+export function watchChildTransport(client, { pipeError, exitError }) {
+  const { child, pending } = client
+  let pipeTimer
+  let disconnect
+  client.fatalError = null
+  client.disconnected = new Promise(resolve => { disconnect = resolve })
+  client.stderr = ''
+  child.stderr.setEncoding('utf8').on('data', chunk => {
+    client.stderr = (client.stderr + chunk).slice(-4000)
+  })
+
+  const fail = err => {
+    if (client.fatalError) return
+    clearTimeout(pipeTimer)
+    client.fatalError = err
+    disconnect(err)
+    for (const { timer, reject } of pending.values()) {
+      clearTimeout(timer)
+      reject(err)
+    }
+    pending.clear()
+  }
+  const failExit = (code, signal) => fail(exitError(code, signal))
+  client.failPipe = detail => {
+    if (client.fatalError || pipeTimer) return
+    // Let close drain stderr, with a deadline if another process holds a pipe open.
+    pipeTimer = setTimeout(() => {
+      const { exitCode, signalCode } = child
+      if (exitCode !== null || signalCode !== null) failExit(exitCode, signalCode)
+      else fail(pipeError(detail))
+    }, 50).unref()
+  }
+  child.on('error', fail)
+  child.once('close', failExit)
+}
+
 export function listenControl(socket, onRequest) {
   const dir = path.dirname(socket)
   fs.mkdirSync(dir, { mode: 0o700 })
