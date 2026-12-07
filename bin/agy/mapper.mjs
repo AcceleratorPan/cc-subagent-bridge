@@ -1,17 +1,12 @@
 import { buildPatchChanges } from './diff.mjs'
+import { truncateCommandOutput } from '../bridge-io.mjs'
 import { isBridgeSendMessage, permissionContext } from './permission.mjs'
 
-const OUTPUT_LIMIT = 30_000
 const SUMMARY_LIMIT = 200
 
 function clip(text, limit) {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim()
   return flat.length > limit ? flat.slice(0, limit - 1) + '…' : flat
-}
-
-function truncateOutput(text) {
-  const s = String(text ?? '')
-  return s.length > OUTPUT_LIMIT ? s.slice(0, OUTPUT_LIMIT) + '\n… (output truncated)' : s
 }
 
 function extractCommand(entry) {
@@ -31,9 +26,9 @@ function extractExecuteOutput(entry) {
       texts.push(item.text)
     }
   }
-  if (texts.length > 0) return truncateOutput(texts.join('\n'))
-  if (typeof entry.rawOutput === 'string') return truncateOutput(entry.rawOutput)
-  if (entry.rawOutput && typeof entry.rawOutput.output === 'string') return truncateOutput(entry.rawOutput.output)
+  if (texts.length > 0) return truncateCommandOutput(texts.join('\n'))
+  if (typeof entry.rawOutput === 'string') return truncateCommandOutput(entry.rawOutput)
+  if (entry.rawOutput && typeof entry.rawOutput.output === 'string') return truncateCommandOutput(entry.rawOutput.output)
   return ''
 }
 

@@ -18,12 +18,13 @@ import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { emit, readStdin, steerWarnings, truncateCommandOutput } from './bridge-io.mjs'
 import { createQuestions } from './bridge-questions.mjs'
 import { SEND_MESSAGE_TOOL } from './bridge-tools.mjs'
 
 const VERSION = '0.4.0'
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
-const OUTPUT_LIMIT = 30_000
 const NOTE_LIMIT = 600
 const CANCELLED_QUESTION = Symbol('cancelled question')
 // thread/list only shows interactive sources unless told otherwise.
@@ -33,21 +34,9 @@ const SOURCE_KINDS = ['cli', 'vscode', 'exec', 'appServer', 'unknown']
 // own SendMessage, run in the codex agent's loop as a subagent's would be.
 const CLAUDE_TOOLS = [{ type: 'function', ...SEND_MESSAGE_TOOL }]
 
-const emit = event => {
-  try {
-    process.stdout.write(JSON.stringify(event) + '\n')
-  } catch {}
-}
 const clip = (text, limit = NOTE_LIMIT) => {
   const flat = String(text ?? '').trim()
   return flat.length > limit ? flat.slice(0, limit) + '…' : flat
-}
-
-async function readStdin() {
-  process.stdin.setEncoding('utf8')
-  let text = ''
-  for await (const chunk of process.stdin) text += chunk
-  return text
 }
 
 class AppServer {
@@ -58,34 +47,45 @@ class AppServer {
     this.onRequest = onRequest ?? answerServerRequest
     this.fatalError = null
     this.child = spawn(codexPath, ['app-server'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] })
-    this.child.stdin.on('error', () => {})
     this.stderr = ''
-    this.child.stderr.on('data', d => {
+    this.child.stderr.setEncoding('utf8').on('data', d => {
       this.stderr = (this.stderr + d).slice(-4000)
     })
+    let disconnect
+    let pipeTimer
+    this.disconnected = new Promise(resolve => { disconnect = resolve })
     const rejectPending = err => {
-      if (!this.fatalError) this.fatalError = err
+      if (this.fatalError) return
+      clearTimeout(pipeTimer)
+      this.fatalError = err
+      disconnect(err)
       for (const { reject } of this.pending.values()) reject(this.fatalError)
       this.pending.clear()
     }
+    const pipeError = detail => new Error(`codex app-server ${detail}: ${clip(this.stderr, 400)}`)
+    this.failPipe = detail => {
+      if (this.fatalError || pipeTimer) return
+      // Let normal process close drain stderr, but handle a live child with a lost pipe.
+      pipeTimer = setTimeout(() => {
+        const status = this.child.signalCode ?? this.child.exitCode
+        rejectPending(pipeError(status === null ? detail : `exited (${status})`))
+      }, 50).unref()
+    }
+    this.child.stdin.on('error', err => this.failPipe(`stdin write failed (${err.message})`))
     this.exited = new Promise(resolve => {
-      let settled = false
-      const finish = info => {
-        if (settled) return
-        settled = true
-        resolve(info)
-      }
-      this.child.once('exit', (code, signal) => finish({ code, signal }))
-      this.child.once('error', err => {
+      this.child.once('exit', (code, signal) => {
+        resolve()
+        this.failPipe(`exited (${signal ?? code})`)
+      })
+      this.child.on('error', err => {
         rejectPending(err)
-        finish({ code: null, signal: null, error: err })
+        if (!this.child.pid) resolve()
       })
     })
-    this.exited.then(({ code, signal, error }) => {
-      const err = error ?? new Error(`codex app-server exited (${signal ?? code}): ${clip(this.stderr, 400)}`)
-      rejectPending(err)
-    })
-    createInterface({ input: this.child.stdout }).on('line', line => this.onLine(line))
+    this.child.once('close', (code, signal) => rejectPending(pipeError(`exited (${signal ?? code})`)))
+    const stdout = createInterface({ input: this.child.stdout })
+    stdout.on('line', line => this.onLine(line))
+    stdout.once('close', () => this.failPipe('closed stdout unexpectedly'))
   }
 
   onLine(line) {
@@ -99,7 +99,7 @@ class AppServer {
       const waiter = this.pending.get(msg.id)
       if (!waiter) return
       this.pending.delete(msg.id)
-      if (msg.error) waiter.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)))
+      if (msg.error) waiter.reject(Object.assign(new Error(msg.error.message ?? JSON.stringify(msg.error)), { rpcError: msg.error }))
       else waiter.resolve(msg.result)
     } else if (msg.method !== undefined && msg.id !== undefined) {
       Promise.resolve(this.onRequest(msg.method, msg.params ?? {}, msg.id))
@@ -113,7 +113,15 @@ class AppServer {
   }
 
   send(message) {
-    this.child.stdin.write(JSON.stringify(message) + '\n')
+    if (!this.child.stdin.writable) return this.failPipe('stdin is not writable')
+    const line = JSON.stringify(message) + '\n'
+    try {
+      this.child.stdin.write(line, err => {
+        if (err) this.failPipe(`stdin write failed (${err.message})`)
+      })
+    } catch (err) {
+      this.failPipe(`stdin write failed (${err.message})`)
+    }
   }
 
   request(method, params) {
@@ -219,7 +227,7 @@ function describeItem(item) {
         type: 'command',
         id: item.id,
         command: innerCommand(item),
-        output: truncate(String(item.aggregatedOutput ?? '')),
+        output: truncateCommandOutput(String(item.aggregatedOutput ?? '')),
         exitCode: item.exitCode ?? null,
         status: item.status,
         durationMs: item.durationMs ?? null,
@@ -246,8 +254,6 @@ function describeItem(item) {
       return undefined
   }
 }
-
-const truncate = output => (output.length > OUTPUT_LIMIT ? output.slice(0, OUTPUT_LIMIT) + '\n… (output truncated)' : output)
 
 // The shell commands a code-mode `exec` script runs, where it spells them out.
 function scriptCommands(script) {
@@ -457,6 +463,11 @@ async function run(req) {
   const done = new Promise(resolve => (resolveDone = resolve))
   // Messages Claude sent before the turn could take them.
   const early = []
+  let earlyIndex = 0
+  let openingSteers = 0
+  let unknownSteers = 0
+  let drainingEarly = true
+  let steerClosed = false
   // `call` events waiting for Claude's answer, by codex's call id.
   const calls = new Map()
   const questions = createQuestions(emit)
@@ -547,7 +558,7 @@ async function run(req) {
             type: 'command',
             id: `${payload.call_id}-${i}`,
             command,
-            output: truncate(results[i].output),
+            output: truncateCommandOutput(results[i].output),
             exitCode: typeof results[i].exit_code === 'number' ? results[i].exit_code : null,
             status: 'completed',
             durationMs: null,
@@ -559,7 +570,7 @@ async function run(req) {
         type: 'command',
         id: payload.call_id,
         command: missing.length > 0 ? missing.map(({ command }) => command).join('\n') : script,
-        output: truncate(output),
+        output: truncateCommandOutput(output),
         exitCode: null,
         status: /^(?:failed|terminated|cancelled|canceled)$/.test(header ?? '') ? 'failed' : 'completed',
         durationMs: null,
@@ -655,10 +666,11 @@ async function run(req) {
         if (usage?.last) emit({ type: 'usage', last: usage.last })
         break
       case 'error':
-        emit({ type: 'note', text: `⚠ ${clip(params.error?.message ?? JSON.stringify(params))}` })
+        if (params.turnId && turnId && params.turnId !== turnId) break
+        emit({ type: 'note', text: `⚠ ${params.willRetry ? 'Codex is reconnecting. ' : ''}${clip(params.error?.message ?? JSON.stringify(params))}` })
         break
       case 'turn/completed':
-        if (turnId && params.turn?.id !== turnId) break
+        if ((!startingTurn && !turnId) || (turnId && params.turn?.id !== turnId)) break
         finished = true
         questions.cancelAll()
         resolveDone(params.turn)
@@ -667,8 +679,16 @@ async function run(req) {
   })
 
   const steer = async text => {
-    await server.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text, text_elements: [] }] })
-    emit({ type: 'steered', text })
+    try {
+      await server.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text, text_elements: [] }] })
+      return true
+    } catch (err) {
+      if (/^no active turn to steer$|^expected active turn id .+ but found /i.test(err.rpcError?.message ?? '')) {
+        steerClosed = true
+        return false
+      }
+      throw err
+    }
   }
 
   const interrupt = async () => {
@@ -696,7 +716,7 @@ async function run(req) {
     const interrupted = interrupt()
     if (turnId && !finished) {
       let timer
-      await Promise.race([interrupted.then(() => done), new Promise(resolve => { timer = setTimeout(resolve, 4000).unref() })])
+      await Promise.race([interrupted.then(() => done), server.disconnected, new Promise(resolve => { timer = setTimeout(resolve, 4000).unref() })])
       clearTimeout(timer)
     }
     try {
@@ -724,12 +744,13 @@ async function run(req) {
         if (response.destroyed) return
         const data = JSON.parse(body || '{}')
         if (request.url === '/steer') {
-          if (finished) return reply(409, { ok: false, reason: 'the codex turn has ended' })
-          if (!turnId) {
+          if (finished || interrupting || steerClosed) return reply(409, { ok: false, reason: 'the codex turn has ended' })
+          if (drainingEarly) {
             early.push(data.text)
             return reply(202, { ok: true, queued: true })
           }
-          await steer(data.text)
+          if (!await steer(data.text)) return reply(409, { ok: false, reason: 'the codex turn has ended' })
+          emit({ type: 'steered', text: data.text })
           return reply(200, { ok: true })
         }
         if (request.url === '/tool-result') {
@@ -781,24 +802,42 @@ async function run(req) {
     })
 
     const opening = [req.input, ...early.splice(0)]
+    openingSteers = opening.length - 1
     for (const text of opening.slice(1)) emit({ type: 'steered', text })
     startingTurn = true
-    const started = await server.request('turn/start', {
+    const started = await Promise.race([server.request('turn/start', {
       threadId,
       input: opening.map(text => ({ type: 'text', text, text_elements: [] })),
       ...(effort ? { effort } : {}),
-    })
+    }), done.then(turn => ({ turn }))])
+    openingSteers = 0
     turnId = started.turn.id
     startingTurn = false
     emit({ type: 'turn', turnId })
-    for (const text of early.splice(0)) await steer(text)
+    let steerCutoff
+    for (; earlyIndex < early.length && !finished && !interrupting; earlyIndex++) {
+      const text = early[earlyIndex]
+      try {
+        // Keep the finished turn even if the last steer never gets a reply.
+        steerCutoff ??= done.then(() => delay(50, undefined, { ref: false }))
+        const submitted = await Promise.race([steer(text), steerCutoff])
+        if (submitted === false) break
+        if (submitted === true) emit({ type: 'steered', text })
+        else unknownSteers++
+      } catch (err) {
+        unknownSteers++
+        if (server.fatalError && !finished) {
+          earlyIndex++
+          throw err
+        }
+      }
+    }
+    drainingEarly = false
 
     const tailing = tail && setInterval(readRollout, 300)
     const turn = await Promise.race([
       done,
-      server.exited.then(({ code, signal, error }) => {
-        throw error ?? new Error(`codex app-server exited (${signal ?? code}): ${clip(server.stderr, 400)}`)
-      }),
+      server.disconnected.then(err => { throw err }),
     ]).finally(() => clearInterval(tailing))
     if (tail) {
       // The rollout's last lines can land just after the turn's end.
@@ -807,17 +846,24 @@ async function run(req) {
     }
     const final = pendingMessage ?? lastMessage
     pendingMessage = undefined
+    const deferredSteers = early.slice(earlyIndex)
+    const completed = turn.status === 'completed' && !interrupting
+    const warnings = interrupting ? [] : steerWarnings(completed ? 0 : deferredSteers.length, unknownSteers)
+    const warningsInBody = completed || turn.status === 'interrupted'
     emit({
       type: 'final',
       status: turn.status,
-      text: final,
-      error: turn.error?.message ?? null,
+      text: warningsInBody && warnings.length ? [final, ...warnings].filter(Boolean).join('\n\n') : final,
+      error: warningsInBody || !warnings.length ? turn.error?.message ?? null : [turn.error?.message ?? turn.status, ...warnings].join('\n'),
+      ...(completed && deferredSteers.length ? { deferredSteers } : {}),
       usage: usage?.total ?? null,
       lastUsage: usage?.last ?? null,
     })
   } catch (err) {
     if (!stopping) {
-      emit({ type: 'error', message: err.message })
+      const rejectedOpening = startingTurn && err.rpcError ? openingSteers : 0
+      const warnings = interrupting ? [] : steerWarnings(early.length - earlyIndex + rejectedOpening, openingSteers - rejectedOpening + unknownSteers)
+      emit({ type: 'error', message: [err.message, ...warnings].join('\n') })
       process.exitCode = 1
     }
   } finally {

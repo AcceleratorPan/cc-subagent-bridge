@@ -17,10 +17,11 @@ describe('plugin order', () => {
   })
 
   test('moves the bridge last and keeps everything else', () => {
-    const text = JSON.stringify({ model: 'opus', enabledPlugins: enabled, env: { A: '1' } }, null, 2)
+    const text = JSON.stringify({ model: 'opus', enabledPlugins: { 'my-bridge@old': false, ...enabled }, env: { A: '1' } }, null, 2)
     const moved = JSON.parse(movedLast(text, 'my-bridge')!)
     expect(Object.keys(moved.enabledPlugins).at(-1)).toBe('my-bridge@my-bridge')
-    expect(Object.keys(moved.enabledPlugins)).toHaveLength(5)
+    expect(Object.keys(moved.enabledPlugins)[0]).toBe('my-bridge@old')
+    expect(Object.keys(moved.enabledPlugins)).toHaveLength(6)
     expect(moved.model).toBe('opus')
     expect(moved.env).toEqual({ A: '1' })
   })

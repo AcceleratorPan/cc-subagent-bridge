@@ -1,5 +1,5 @@
-import type { BackendAdapter, CommandContext, FinalInfo, RunContext, RunIntent, ThreadInfo } from '../../core/types'
-import { runFields } from '../shared'
+import type { BackendAdapter, CommandContext, FinalInfo, RunContext, ThreadInfo } from '../../core/types'
+import { agentTools, runFields, runIntent } from '../shared'
 import {
   AGENT_NAME,
   type Directive,
@@ -8,7 +8,6 @@ import {
   parseDirective,
   resolveSettings,
   roleInstructions,
-  sessionName,
 } from './policy'
 import {
   type FinalEvent,
@@ -42,9 +41,7 @@ export const codexBackend: BackendAdapter = {
   label: 'codex',
   helperPath: 'bin/codex-agent.mjs',
   callPrefix: 'toolu_codexbridge_',
-  reportTag: '[cc-subagent-bridge]',
-  agentTools: ['Bash', 'Edit', 'Write', 'SendMessage'],
-  outboundTools: { send_message: 'SendMessage' },
+  ...agentTools,
   command: {
     name: 'codex',
     description: 'cc-subagent-bridge: codex subagent sessions of this project, the settings in force; `order` puts the bridge last',
@@ -54,15 +51,7 @@ export const codexBackend: BackendAdapter = {
   describeAgent,
   fallbackPrompt: () => FALLBACK_PROMPT,
 
-  parseIntent(input: string): RunIntent {
-    const { directive, body } = parseDirective(input)
-    return {
-      body,
-      requestedName: directive.name !== undefined ? sessionName(directive.name) : undefined,
-      fresh: Boolean(directive.fresh),
-      directive,
-    }
-  },
+  parseIntent: input => runIntent(parseDirective(input)),
 
   buildRunRequest(ctx: RunContext): Record<string, unknown> {
     const options = ctx.options as Options
@@ -95,9 +84,7 @@ export const codexBackend: BackendAdapter = {
     return formatCodexReport(final as unknown as FinalEvent, thread as unknown as ThreadEvent | undefined)
   },
 
-  threadIdFromReport(report: string | undefined): string | undefined {
-    return threadIdFromReport(report)
-  },
+  threadIdFromReport,
 
   async runCommand(ctx: CommandContext): Promise<{ text: string }> {
     const options = ctx.options as Options

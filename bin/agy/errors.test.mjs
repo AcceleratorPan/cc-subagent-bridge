@@ -22,6 +22,8 @@ describe('classifyError', () => {
   it('classifies P0-calibrated -32000 Authentication required and auth errors with halt=true', () => {
     for (const err of [
       { rpcError: { code: -32000, message: 'Authentication required' } },
+      { rpcError: { code: -32000, message: 'Auth failed' } },
+      new Error('Authentication failed'),
       new Error('auth_required'),
       new Error('UNAUTHENTICATED: please sign in'),
       new Error('User is not logged in'),
@@ -34,11 +36,23 @@ describe('classifyError', () => {
   })
 
   it('classifies other errors with halt=false and appends stderr tail', () => {
-    const c = classifyError(new Error('network reset'), 'connection dropped')
+    const c = classifyError(new Error('network retries exhausted after a network reset'), 'connection dropped')
     assert.equal(c.kind, 'other')
     assert.equal(c.halt, false)
     assert.match(c.message, /network reset/)
     assert.match(c.message, /connection dropped/)
+  })
+
+  it('uses the current RPC timeout and bounds diagnostic text despite earlier auth and quota errors', () => {
+    const err = { rpcError: { code: -32000, message: 'session/prompt timed out' } }
+    for (const line of ['HTTP 429', 'Authentication required', 'HTTP 429, retrying']) {
+      const c = classifyError(err, 'debug '.repeat(200) + '\n' + line)
+      assert.equal(c.halt, false)
+      assert.match(c.message, /session\/prompt timed out/)
+      assert.ok(c.message.length < 650)
+    }
+    const endedAfterRetry = { message: 'agy acp exited (1)', exitCode: 1, stderrTail: 'HTTP 429, retrying' }
+    assert.equal(classifyError(endedAfterRetry).halt, false)
   })
 
   it('uses the full captured stderr for auth and quota even if the latest tail differs', () => {

@@ -20,7 +20,6 @@ export class AcpClient {
       shell: false,
       env: process.env,
     })
-    this.child.stdin.on('error', () => {})
 
     this.onExitHook = () => {
       try {
@@ -41,6 +40,7 @@ export class AcpClient {
       }
       this.pending.clear()
     }
+    this.child.stdin.on('error', err => rejectAll(Object.assign(err, { transportClosed: true })))
 
     this.exited = new Promise(resolve => {
       this.child.once('exit', (code, signal) => {
@@ -67,7 +67,7 @@ export class AcpClient {
       if (this.closed) return
       const t = setTimeout(() => {
         if (!this.closed) {
-          rejectAll(Object.assign(new Error('agy acp stdout closed unexpectedly'), { stderrTail: this.stderr }))
+          rejectAll(Object.assign(new Error('agy acp stdout closed unexpectedly'), { stderrTail: this.stderr, transportClosed: true }))
         }
       }, 50)
       t.unref()
@@ -128,11 +128,13 @@ export class AcpClient {
     }
   }
 
-  send(message) {
-    if (this.closed || this.child.stdin.destroyed) return
+  send(message, onWriteError) {
     try {
-      this.child.stdin.write(JSON.stringify(message) + '\n')
-    } catch {}
+      if (this.closed || !this.child.stdin.writable) throw new Error('agy acp stdin is not writable')
+      this.child.stdin.write(JSON.stringify(message) + '\n', onWriteError)
+    } catch (err) {
+      onWriteError?.(err)
+    }
   }
 
   notify(method, params) {
@@ -150,7 +152,11 @@ export class AcpClient {
           }, timeoutMs)
         : null
       this.pending.set(id, { timer, resolve, reject })
-      this.send({ jsonrpc: '2.0', id, method, params })
+      this.send({ jsonrpc: '2.0', id, method, params }, err => {
+        if (!err || !this.pending.delete(id)) return
+        clearTimeout(timer)
+        reject(err)
+      })
     })
   }
 

@@ -121,6 +121,12 @@ function respondConfig(method, id, params) {
     return
   }
   if (method === 'session/set_config_option' && params?.configId) {
+    if (scenario === 'no-config-snapshot') {
+      updateConfigOption(params.configId, params.value)
+      if (params.configId === 'model') updateConfigOption('thought_level', 'medium')
+      respond(id, {})
+      return
+    }
     respond(id, { configOptions: updateConfigOption(params.configId, params.value) })
     return
   }
@@ -170,6 +176,10 @@ rl.on('line', async line => {
     if (activePromptId !== null) {
       const pid = activePromptId
       activePromptId = null
+      if (scenario === 'preempt-old-error') {
+        respondError(pid, -32603, 'Original prompt failed before redirect')
+        return
+      }
       const stopReason = scenario === 'steer-complete-race' ? 'end_turn' : 'cancelled'
       respond(pid, { stopReason, usage: { inputTokens: 10, cachedReadTokens: 0, cachedWriteTokens: 0, outputTokens: 2, thoughtTokens: 0 } })
     }
@@ -195,8 +205,12 @@ rl.on('line', async line => {
         respondError(id, -32000, 'Authentication required')
         break
       }
-      if (scenario === 'steer-test') {
+      if (scenario === 'steer-test' || scenario === 'startup-error') {
         await new Promise(r => setTimeout(r, 350))
+      }
+      if (scenario === 'startup-error') {
+        respondError(id, -32603, 'Session could not start')
+        break
       }
       activeSessionId = process.env.FAKE_AGY_SESSION_ID || 'sess-fake-1'
       storedMcpServers = Array.isArray(params?.mcpServers) ? params.mcpServers : []
@@ -396,7 +410,11 @@ rl.on('line', async line => {
         respond(id, { stopReason: 'end_turn', usage: { inputTokens: 50, cachedReadTokens: 0, cachedWriteTokens: 0, outputTokens: 5, thoughtTokens: 0 } })
         break
       }
-      if (scenario === 'steer-preempt' || scenario === 'steer-cap' || scenario === 'steer-complete-race') {
+      if (scenario === 'preempt-new-error' && promptCount === 2) {
+        respondError(id, -32603, 'Replacement prompt failed after submission')
+        break
+      }
+      if (scenario === 'steer-preempt' || scenario === 'steer-cap' || scenario === 'steer-complete-race' || scenario.startsWith('preempt-')) {
         if (promptCount === 1 || scenario === 'steer-cap') {
           notify('session/update', {
             sessionId: sid,

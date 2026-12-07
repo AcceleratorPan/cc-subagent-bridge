@@ -90,6 +90,108 @@ async function runQuestionScenario(scenario, onQuestion, resume = false) {
 }
 
 describe('codex-agent helper integration', () => {
+  it('keeps a reconnecting turn steerable and reports a lost app-server transport promptly', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-connection-'))
+    const controlSocket = path.join(cwd, 'ctl.sock')
+    const pidFile = path.join(cwd, 'pid')
+    const request = { op: 'run', cwd, codexPath: FAKE_CODEX, controlSocket, input: 'Check connection.' }
+    const env = { FAKE_CODEX_STATE: path.join(cwd, 'state.json') }
+    try {
+      const restored = await runCodexHelper(request, { ...env, FAKE_CODEX_CONNECTION: 'reconnecting' }, 3000, async event => {
+        if (event.type === 'note' && event.text.includes('reconnecting')) {
+          assert.equal(await postSocket(controlSocket, '/steer', { text: 'Still here' }), 200)
+        }
+      })
+      assert.equal(restored.code, 0)
+      assert.equal(restored.events.filter(event => event.type === 'turn').length, 1)
+      assert.match(restored.events.find(event => event.type === 'final').text, /Steered: Still here/)
+
+      const lost = await runCodexHelper(request, { ...env, FAKE_CODEX_CONNECTION: 'close-stdout', FAKE_CODEX_STUBBORN_PID: pidFile }, 3000)
+      assert.equal(lost.code, 1)
+      assert.match(lost.events.find(event => event.type === 'error').message, /closed stdout unexpectedly/)
+      assert.equal(fs.existsSync(controlSocket), false)
+      assert.throws(() => process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 0), { code: 'ESRCH' })
+    } finally {
+      if (fs.existsSync(pidFile)) {
+        try { process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 'SIGKILL') } catch {}
+      }
+      fs.rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('reports the final exit diagnostic and settles a write to a closed app-server stdin', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-pipes-'))
+    const controlSocket = path.join(cwd, 'ctl.sock')
+    const pidFile = path.join(cwd, 'pid')
+    const request = { op: 'run', cwd, codexPath: FAKE_CODEX, controlSocket, input: 'Check pipes.' }
+    const env = { FAKE_CODEX_STATE: path.join(cwd, 'state.json') }
+    try {
+      const ended = await runCodexHelper(request, { ...env, FAKE_CODEX_CONNECTION: 'final-stderr' })
+      assert.equal(ended.code, 1)
+      assert.match(ended.events.find(event => event.type === 'error').message, /exited \(17\): Final backend diagnostic/)
+
+      const lost = await runCodexHelper(request, { ...env, FAKE_CODEX_CONNECTION: 'close-stdin', FAKE_CODEX_STUBBORN_PID: pidFile }, 3000, async event => {
+        if (event.type === 'turn') {
+          assert.equal(await postSocket(controlSocket, '/steer', { text: 'Closed pipe' }), 500)
+        }
+      })
+      assert.equal(lost.code, 1)
+      assert.match(lost.events.find(event => event.type === 'error').message, /stdin write failed|stdin is not writable/)
+      assert.throws(() => process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 0), { code: 'ESRCH' })
+    } finally {
+      if (fs.existsSync(pidFile)) {
+        try { process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 'SIGKILL') } catch {}
+      }
+      fs.rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  for (const scenario of ['ordered', 'early-end', 'rejected', 'unknown', 'start-rejected', 'remote-stop']) {
+    it(`settles the startup steer FIFO when the turn is ${scenario}`, async () => {
+      const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-steer-fifo-'))
+      const controlSocket = path.join(cwd, 'ctl.sock')
+      const request = { op: 'run', cwd, codexPath: FAKE_CODEX, controlSocket, input: 'Original task.' }
+      const env = { FAKE_CODEX_STATE: path.join(cwd, 'state.json'), FAKE_CODEX_STARTUP_STEER: scenario }
+      const markers = { 'turn/start pending': 'A', 'turn/started sent': 'B', 'turn/steer pending A': 'C' }
+      const submitted = []
+      try {
+        const result = await runCodexHelper(request, env, 3000, async event => {
+          const text = event.type === 'message' && markers[event.text]
+          if (!text) return
+          assert.equal(await postSocket(controlSocket, '/steer', { text }), 202)
+          submitted.push(text)
+        })
+        const startupRejected = scenario === 'start-rejected'
+        assert.equal(result.code, startupRejected ? 1 : 0)
+        assert.deepEqual(submitted, startupRejected || scenario === 'early-end' || scenario === 'remote-stop' ? ['A', 'B'] : ['A', 'B', 'C'])
+        if (startupRejected) {
+          assert.match(result.events.find(event => event.type === 'error').message, /not submitted: 2/)
+          return
+        }
+        const final = result.events.find(event => event.type === 'final')
+        if (scenario === 'remote-stop') {
+          assert.equal(final.status, 'interrupted')
+          assert.match(final.text, /not submitted: 2/)
+          assert.equal(final.deferredSteers, undefined)
+          return
+        }
+        assert.equal(final.status, 'completed')
+        assert.equal(final.text.split('\n')[0], scenario === 'ordered' ? 'Original result: A,B,C' : 'Original result: ')
+        const confirmed = result.events.filter(event => event.type === 'steered').map(event => event.text)
+        assert.deepEqual(confirmed, scenario === 'ordered' ? ['A', 'B', 'C'] : [])
+        if (scenario === 'ordered') assert.equal(final.deferredSteers, undefined)
+        if (scenario === 'early-end') assert.deepEqual(final.deferredSteers, ['A', 'B'])
+        if (scenario === 'rejected') assert.deepEqual(final.deferredSteers, ['A', 'B', 'C'])
+        if (scenario === 'unknown') {
+          assert.deepEqual(final.deferredSteers, ['B', 'C'])
+          assert.match(final.text, /unknown submission result: 1/)
+        }
+      } finally {
+        fs.rmSync(cwd, { recursive: true, force: true })
+      }
+    })
+  }
+
   it('fails fast with ENOENT (no startup race hang) when codexPath does not exist', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-enoent-'))
     const socketPath = path.join(tmp, 'ctrl.sock')

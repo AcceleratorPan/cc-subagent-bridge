@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { AcpClient } from './agy/acp-client.mjs'
 import { buildAgyArgs } from './agy/args.mjs'
 import { elicitationQuestion } from './agy/elicitation.mjs'
@@ -17,6 +18,7 @@ import { classifyError, isSessionNotFoundError } from './agy/errors.mjs'
 import { AcpMapper } from './agy/mapper.mjs'
 import { decidePermission } from './agy/permission.mjs'
 import { claimName, find as findSession, findById as findSessionById, list as listSessions, remove as removeSession, touch as touchSession } from './agy/session-store.mjs'
+import { emit, readStdin, steerWarnings } from './bridge-io.mjs'
 import { createQuestions } from './bridge-questions.mjs'
 
 const VERSION = '0.4.0'
@@ -24,19 +26,6 @@ const USAGE_LIMIT = 1500
 const MAX_PREEMPTS = 5
 const CANCEL_GRACE_MS = 4000
 const STOP_TIMEOUT_MS = 5500
-
-const emit = event => {
-  try {
-    process.stdout.write(JSON.stringify(event) + '\n')
-  } catch {}
-}
-
-async function readStdin() {
-  process.stdin.setEncoding('utf8')
-  let text = ''
-  for await (const chunk of process.stdin) text += chunk
-  return text
-}
 
 function isCompoundModelId(openRes, modelId) {
   const avail = openRes?.models?.availableModels
@@ -88,19 +77,16 @@ async function applySessionConfig(client, sessionId, openRes, req, created, stor
     } else {
       modeSnapshotCurrent = false
       try {
-        if (usedCompoundModel) {
-          await client.request('session/set_model', { sessionId, modelId: requestedModel }, 15_000)
-          effectiveModel = requestedModel
-          effectiveEffort = compoundEffort ?? effectiveEffort
-        } else {
-          const res = await client.request('session/set_config_option', { sessionId, configId: 'model', value: requestedModel }, 15_000)
-          if (Array.isArray(res?.configOptions)) {
-            configOptions = res.configOptions
-            modeSnapshotCurrent = true
-          }
-          effectiveModel = findConfigOption(configOptions, 'model')?.currentValue ?? requestedModel
-          effectiveEffort = findConfigOption(configOptions, 'thought_level')?.currentValue ?? effectiveEffort
+        const res = usedCompoundModel
+          ? await client.request('session/set_model', { sessionId, modelId: requestedModel }, 15_000)
+          : await client.request('session/set_config_option', { sessionId, configId: 'model', value: requestedModel }, 15_000)
+        const updatedOptions = res?.configOptions
+        if (Array.isArray(updatedOptions)) {
+          configOptions = updatedOptions
+          modeSnapshotCurrent = true
         }
+        effectiveModel = usedCompoundModel ? requestedModel : findConfigOption(updatedOptions, 'model')?.currentValue ?? requestedModel
+        effectiveEffort = findConfigOption(updatedOptions, 'thought_level')?.currentValue ?? compoundEffort ?? null
       } catch (err) {
         if (classifyError(err, client.stderr).halt) throw err
         emit({ type: 'note', text: `agy could not set model ${requestedModel}: ${err.message}; using default` })
@@ -118,11 +104,9 @@ async function applySessionConfig(client, sessionId, openRes, req, created, stor
 
   if (!explicitEffort && stepEffort && thoughtOpt?.options?.length) {
     const values = thoughtOpt.options.map(o => o.value)
-    const curEffort = previousEffort ?? effectiveEffort ?? thoughtOpt.currentValue
-    const curIdx = values.indexOf(curEffort)
-    const baseIdx = curIdx >= 0 ? curIdx : Math.min(1, values.length - 1)
-    const nextIdx = Math.min(values.length - 1, Math.max(0, baseIdx + stepEffort))
-    targetEffort = values[nextIdx]
+    const baseline = [previousEffort, defaultEffort, effectiveEffort].find(value => values.includes(value))
+    const baseIdx = values.indexOf(baseline)
+    targetEffort = baseIdx < 0 ? undefined : values[Math.min(values.length - 1, Math.max(0, baseIdx + stepEffort))]
   }
 
   if (targetEffort && targetEffort !== effectiveEffort) {
@@ -133,8 +117,8 @@ async function applySessionConfig(client, sessionId, openRes, req, created, stor
         configOptions = res.configOptions
         modeSnapshotCurrent = true
       }
-      effectiveEffort = findConfigOption(configOptions, 'thought_level')?.currentValue ?? targetEffort
-      const baseModel = findConfigOption(configOptions, 'model')?.currentValue
+      effectiveEffort = findConfigOption(res?.configOptions, 'thought_level')?.currentValue ?? targetEffort
+      const baseModel = findConfigOption(res?.configOptions, 'model')?.currentValue
       if (baseModel) {
         effectiveModel = baseModel
       } else if (effectiveModel && COMPOUND_EFFORT_RE.test(effectiveModel)) {
@@ -190,6 +174,7 @@ async function run(req) {
   let userCancelRequested = false
   let preempting = false
   let preemptCount = 0
+  let steersInFlight = 0
   let pendingClaim
   let control
   let client
@@ -402,10 +387,10 @@ async function run(req) {
     const supportsResume = Boolean(sessionCaps.resume)
     const supportsLoad = Boolean(caps.loadSession ?? caps.load_session ?? sessionCaps.load)
 
-    const mcpServerPath = path.resolve(import.meta.dirname, 'agy/mcp-bridge-server.mjs')
+    const mcpServer = new URL('./agy/mcp-bridge-server.mjs', import.meta.url)
     const mcpServers =
       req.claudeTools && req.controlSocket
-        ? [{ name: 'cc-bridge', command: process.execPath, args: [mcpServerPath, '--socket', req.controlSocket], env: [] }]
+        ? [{ name: 'cc-bridge', command: process.execPath, args: [fileURLToPath(mcpServer), '--socket', req.controlSocket], env: [] }]
         : []
 
     const existing = req.sessionId
@@ -490,6 +475,7 @@ async function run(req) {
     })
 
     const earlyTexts = early.splice(0)
+    steersInFlight = earlyTexts.length
     for (const text of earlyTexts) emit({ type: 'steered', text })
 
     let currentBlocks = []
@@ -500,7 +486,7 @@ async function run(req) {
     let originalInput = [req.input, ...earlyTexts].filter(Boolean).join('\n\n')
     const redirects = []
     let promptRes
-    let lastUsage = null
+    let hasUsage = false
     const totalUsage = {
       inputTokens: 0,
       cachedInputTokens: 0,
@@ -512,10 +498,11 @@ async function run(req) {
     for (;;) {
       promptSent = true
       promptRes = await client.request('session/prompt', { sessionId, prompt: currentBlocks }, null)
+      steersInFlight = 0
       client.cancelPendingServerRequests()
       const mappedUsage = mapUsage(promptRes?.usage)
       if (mappedUsage) {
-        lastUsage = mappedUsage
+        hasUsage = true
         emit({ type: 'usage', last: mappedUsage })
         totalUsage.inputTokens += mappedUsage.inputTokens
         totalUsage.cachedInputTokens += mappedUsage.cachedInputTokens
@@ -527,6 +514,7 @@ async function run(req) {
         preemptCount++
         preempting = false
         const steered = preemptiveSteers.splice(0)
+        steersInFlight = steered.length
         for (const ev of mapper.flushInterruptedTools()) emit(ev)
         for (const text of steered) emit({ type: 'steered', text })
         if (promptRes?.stopReason === 'cancelled') {
@@ -564,7 +552,7 @@ async function run(req) {
       warnings.push(`⚠ agy stopped early: ${stopReason}`)
     }
 
-    emit({ type: 'final', status, text: fin.text, error, warnings, usage: lastUsage ? totalUsage : null })
+    emit({ type: 'final', status, text: fin.text, error, warnings, usage: hasUsage ? totalUsage : null })
   } catch (err) {
     finished = true
     const fin = mapper ? mapper.finish() : { events: [], text: '', warnings: [] }
@@ -573,28 +561,20 @@ async function run(req) {
     if (userCancelRequested) {
       emit({ type: 'final', status: 'interrupted', text: fin.text, error: null, warnings: fin.warnings, usage: null })
     } else {
-      const classified = classifyError(err, client?.stderr ?? '')
-      if (classified.halt) {
+      const { message, halt } = classifyError(err, client?.stderr ?? '')
+      const warnings = steerWarnings(early.length + preemptiveSteers.length, steersInFlight)
+      if (halt || promptSent) {
         emit({
           type: 'final',
           status: 'failed',
           text: fin.text,
-          error: classified.message,
-          warnings: fin.warnings,
-          halt: true,
-          usage: null,
-        })
-      } else if (promptSent) {
-        emit({
-          type: 'final',
-          status: 'failed',
-          text: fin.text,
-          error: classified.message,
-          warnings: fin.warnings,
+          error: message,
+          warnings: [...fin.warnings, ...warnings],
+          ...(halt ? { halt } : {}),
           usage: null,
         })
       } else {
-        emit({ type: 'error', message: classified.message })
+        emit({ type: 'error', message: [message, ...warnings].join('\n') })
         process.exitCode = 1
       }
     }

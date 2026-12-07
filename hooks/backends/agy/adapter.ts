@@ -1,5 +1,5 @@
-import type { BackendAdapter, CommandContext, FinalInfo, RunContext, RunIntent, ThreadInfo } from '../../core/types'
-import { runFields } from '../shared'
+import type { BackendAdapter, CommandContext, RunContext, ThreadInfo } from '../../core/types'
+import { agentTools, runFields, runIntent } from '../shared'
 import {
   AGENT_NAME,
   type AgyRunSettings,
@@ -9,7 +9,6 @@ import {
   parseDirective,
   resolveSettings,
   roleInstructions,
-  sessionName,
 } from './policy'
 import { formatReport, threadIdFromReport } from './report'
 
@@ -43,9 +42,7 @@ export const agyBackend: BackendAdapter = {
   label: 'agy',
   helperPath: 'bin/agy-agent.mjs',
   callPrefix: 'toolu_agybridge_',
-  reportTag: '[cc-subagent-bridge]',
-  agentTools: ['Bash', 'Edit', 'Write', 'SendMessage'],
-  outboundTools: { send_message: 'SendMessage' },
+  ...agentTools,
   command: {
     name: 'agy',
     description: 'cc-subagent-bridge: agy subagent sessions of this project, settings and quota; `order` puts the bridge last',
@@ -55,15 +52,7 @@ export const agyBackend: BackendAdapter = {
   describeAgent,
   fallbackPrompt: () => FALLBACK_PROMPT,
 
-  parseIntent(input: string): RunIntent {
-    const { directive, body } = parseDirective(input)
-    return {
-      body,
-      requestedName: directive.name !== undefined ? sessionName(directive.name) : undefined,
-      fresh: Boolean(directive.fresh),
-      directive,
-    }
-  },
+  parseIntent: input => runIntent(parseDirective(input)),
 
   buildRunRequest(ctx: RunContext): Record<string, unknown> {
     const options = ctx.options as Options
@@ -100,13 +89,8 @@ export const agyBackend: BackendAdapter = {
     return parts.join(' · ')
   },
 
-  formatReport(final: FinalInfo, thread: ThreadInfo | undefined): string {
-    return formatReport(final, thread)
-  },
-
-  threadIdFromReport(report: string | undefined): string | undefined {
-    return threadIdFromReport(report)
-  },
+  formatReport,
+  threadIdFromReport,
 
   async runCommand(ctx: CommandContext): Promise<{ text: string }> {
     const options = ctx.options as Options

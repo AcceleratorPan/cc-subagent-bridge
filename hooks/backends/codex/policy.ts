@@ -2,6 +2,7 @@
 // the plugin's options, the directive, the Agent call and Claude's
 // permission mode turn into the settings of a codex run.
 
+import { isSet } from '../shared'
 export { NAME_PREFIX, sessionName, slug } from '../shared'
 
 export const AGENT_NAME = 'codex'
@@ -68,8 +69,6 @@ export function parseDirective(text: string): { directive: Directive; body: stri
   }
   return { directive, body: text.slice(match[0].length).replace(/^\s*\n/, '') }
 }
-
-const isSet = (value: string | undefined) => value !== undefined && value !== '' && value !== 'inherit'
 
 /** Sandbox and approval that follow Claude's permission mode, as a subagent's do. */
 export function followClaude(permissionMode: string | undefined): Pick<RunSettings, 'sandbox' | 'approvalPolicy' | 'approvalsReviewer'> {

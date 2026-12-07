@@ -1,5 +1,5 @@
-const QUOTA_RE = /\b429\b|RESOURCE_EXHAUSTED|quota|rate[- ]?limit|too many requests|exhausted/i
-const AUTH_RE = /authentication required|auth_required|UNAUTHENTICATED|not authenticated|not logged in|please sign in|login required/i
+const QUOTA_RE = /\b429\b|RESOURCE_EXHAUSTED|quota|rate[- ]?limit|too many requests/i
+const AUTH_RE = /\bauth(?:entication)?[ _-](?:required|failed)\b|UNAUTHENTICATED|not authenticated|not logged in|please sign in|login required/i
 const NOT_FOUND_RE = /session not found|conversation not found|unknown session/i
 
 export function isSessionNotFoundError(err) {
@@ -14,10 +14,23 @@ export function classifyError(err, stderrTail = '') {
   const rawMsg = String(err?.rpcError?.message ?? err?.message ?? err ?? 'unknown error')
   const capturedTail = err?.stderrTail?.trim() ?? ''
   const tail = String(stderrTail ?? '').trim() || capturedTail
-  const combined = `${rawMsg}\n${tail}${tail.includes(capturedTail) ? '' : `\n${capturedTail}`}`
-  const haltDetail = err?.exitCode !== undefined && tail ? `${rawMsg}: ${tail.slice(-400)}` : rawMsg
+  const classifyText = text => QUOTA_RE.test(text) ? 'quota' : AUTH_RE.test(text) ? 'auth' : undefined
+  const classifyLastLine = stderr => {
+    const line = stderr.slice(stderr.lastIndexOf('\n') + 1)
+    if (!/\b(?:retrying|will retry|recovered)\b/i.test(line)) return classifyText(line)
+  }
+  const currentKind = code === 429 || status === 429 || status === 'RESOURCE_EXHAUSTED'
+    ? 'quota'
+    : status === 'UNAUTHENTICATED' ? 'auth' : classifyText(rawMsg)
+  const transportClosed = err?.exitCode !== undefined || err?.transportClosed
+  const kind = currentKind ?? (transportClosed
+    ? classifyLastLine(tail) ?? classifyLastLine(capturedTail)
+    : undefined)
+  const detail = tail.slice(-600)
+  const withTail = detail && !rawMsg.includes(detail) ? `${rawMsg}\n${detail}` : rawMsg
+  const haltDetail = transportClosed ? withTail : rawMsg
 
-  if (code === 429 || status === 429 || status === 'RESOURCE_EXHAUSTED' || QUOTA_RE.test(combined)) {
+  if (kind === 'quota') {
     return {
       kind: 'quota',
       halt: true,
@@ -25,7 +38,7 @@ export function classifyError(err, stderrTail = '') {
     }
   }
 
-  if ((code === -32000 && /auth/i.test(combined)) || AUTH_RE.test(combined)) {
+  if (kind === 'auth') {
     return {
       kind: 'auth',
       halt: true,
@@ -36,6 +49,6 @@ export function classifyError(err, stderrTail = '') {
   return {
     kind: 'other',
     halt: false,
-    message: tail && !rawMsg.includes(tail) ? `${rawMsg}\n${tail}` : rawMsg,
+    message: withTail,
   }
 }

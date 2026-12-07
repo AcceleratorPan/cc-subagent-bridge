@@ -1,6 +1,13 @@
-import type { RunContext } from '../core/types'
+import type { RunContext, RunIntent } from '../core/types'
 
 export const NAME_PREFIX = 'claude-subagent-'
+export const agentTools = {
+  reportTag: '[cc-subagent-bridge]',
+  agentTools: ['Bash', 'Edit', 'Write', 'SendMessage'],
+  outboundTools: { send_message: 'SendMessage' },
+} as const
+
+export const isSet = (value: string | undefined): value is string => value !== undefined && value !== '' && value !== 'inherit'
 
 /** A session-name slug: letters (any script), digits, hyphens and underscores. */
 export function slug(text: string): string {
@@ -17,6 +24,10 @@ export function slug(text: string): string {
 export function sessionName(name: string): string {
   const bare = name.startsWith(NAME_PREFIX) ? name.slice(NAME_PREFIX.length) : name
   return NAME_PREFIX + (slug(bare) || 'agent')
+}
+
+export function runIntent({ directive, body }: { directive: { name?: string; fresh?: boolean }; body: string }): RunIntent {
+  return { body, requestedName: directive.name !== undefined ? sessionName(directive.name) : undefined, fresh: Boolean(directive.fresh), directive }
 }
 
 export function runFields(ctx: RunContext) {

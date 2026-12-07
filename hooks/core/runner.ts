@@ -10,9 +10,12 @@ export class Runner {
   private queue: HelperEvent[] = []
   private buffer = ''
   private pieces: AsyncIterator<ProcessSpawnChunk>
+  private cancellation?: Promise<void>
   ready = false
   ended = false
   deferSteers = false
+  steerInFlight = false
+  unconfirmedSteers = 0
   stderr = ''
   thread: ThreadInfo | undefined
   settings?: unknown
@@ -64,7 +67,7 @@ export class Runner {
     } catch (err) {
       if (signal.aborted) throw err
       this.queue.push({ type: 'error', message: err instanceof Error ? err.message : String(err) })
-      this.ended = true
+      void this.stop()
     } finally {
       signal.removeEventListener('abort', onAbort)
     }
@@ -97,9 +100,20 @@ export class Runner {
     this.queue.unshift(...events)
   }
 
+  async finish() {
+    if (this.ended) return this.cancellation
+    this.ended = true
+    // Returning the host stream cancels it without waiting for the child to exit.
+    try {
+      while (!(await this.pieces.next()).done) { /* Drain terminal helper output. */ }
+    } catch {
+      await this.stop()
+    }
+  }
+
   stop() {
     this.ended = true
-    return (this.stream as unknown as AsyncGenerator<unknown, unknown, unknown>).return(undefined).then(() => undefined, () => undefined)
+    return this.cancellation ??= (this.stream as unknown as AsyncGenerator<unknown, unknown, unknown>).return(undefined).then(() => undefined, () => undefined)
   }
 }
 

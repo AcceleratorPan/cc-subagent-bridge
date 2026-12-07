@@ -1,6 +1,7 @@
 import type { Register, TurnStepChunk, TurnUsage } from 'claude-code'
 import { commandInput, type CommandEvent, type MirroredCall, mirrorCommand, mirrorPatch, type PatchEvent } from './mirror'
 import { movedLast, pluginsAfter } from './order'
+import { dataDirectory, loadSavedAgent, saveAgent, type SavedAgent } from './persistence'
 import { controlSocket, helperArgv, post, Runner } from './runner'
 import { type ApiMessage, HANDBACK, handbackActive, lastReport, newInstructions, planStep, type Row } from './step'
 import type { $, BackendAdapter, FinalInfo, HelperEvent, SpawnFacts, StepAnswer, ThreadInfo } from './types'
@@ -14,14 +15,7 @@ type UsagePayload = {
 }
 
 type OutboundCall = { callId: string } | { questionId: string }
-type SteerResult = 'steered' | 'pending' | 'stopped'
-type StoredState = {
-  backend?: string
-  threadId?: string
-  sessionName?: string
-  report?: string
-  previousSettings?: unknown
-}
+type SteerResult = 'steered' | 'pending' | 'unconfirmed' | 'stopped'
 
 // What a bridged agent carries between its steps and turns.
 type AgentState = {
@@ -34,7 +28,7 @@ type AgentState = {
   sessionName?: string
   previousSettings?: unknown
   report?: string
-  stored?: StoredState | null
+  stored?: SavedAgent
   /** From the agent's start to its report: Claude's messages are the backend's to take. */
   live: boolean
   /** Messages taken while no backend turn could take them yet. */
@@ -62,6 +56,7 @@ type BridgeState = {
   otherAgents: Set<string>
   busySessions: Map<string, string>
   mirrored: Map<string, { agentId: string } & ({ answer: MirroredCall['answer'] } | { item: string })>
+  dataDir?: Promise<string | undefined>
 }
 
 function createBridgeState(options: Record<string, unknown>, adapters: readonly BackendAdapter[]): BridgeState {
@@ -108,7 +103,9 @@ async function awaitSpawn($: $, ctx: BridgeState, agentId: string) {
   if (!waiter) {
     let resolve!: () => void
     const spawned = new Promise<void>(done => { resolve = done })
-    const ready = Promise.race([spawned, $.clock.sleep(3000)]).finally(() => ctx.spawnWaiters.delete(agentId))
+    const ready = Promise.race([spawned, $.clock.sleep(3000)]).finally(() => {
+      if (!ctx.states.has(agentId)) ctx.spawnWaiters.delete(agentId)
+    })
     waiter = { ready, resolve }
     ctx.spawnWaiters.set(agentId, waiter)
   }
@@ -128,7 +125,9 @@ async function resolveAgent($: $, ctx: BridgeState, agentId: string): Promise<{ 
   if (info) {
     const adapter = adapterForType($, ctx, info.type)
     if (adapter) {
-      stateOf(ctx, agentId, adapter).description = info.description
+      const known = stateOf(ctx, agentId, adapter)
+      known.description = info.description
+      known.cwd = info.cwd
       return { adapter, description: info.description }
     }
     ctx.otherAgents.add(agentId)
@@ -144,31 +143,23 @@ async function resolveAgent($: $, ctx: BridgeState, agentId: string): Promise<{ 
 async function loadState($: $, ctx: BridgeState, agentId: string, adapter: BackendAdapter, rows: readonly Row[]): Promise<AgentState> {
   const state = stateOf(ctx, agentId, adapter)
   if (state.stored === undefined) {
-    const stored = (await $.store.get(`agent:${agentId}`)) as StoredState | undefined
-    const matchesBackend = stored && (stored.backend === undefined ? adapter === ctx.adapters[0] : stored.backend === adapter.id)
-    state.stored = matchesBackend ? stored : null
-    state.report = lastReport(rows, adapter.reportTag) ?? (matchesBackend ? stored?.report : undefined)
-    state.sessionName = matchesBackend ? stored?.sessionName : undefined
-    state.threadId = (matchesBackend ? stored?.threadId : undefined) ?? adapter.threadIdFromReport(state.report)
-    state.previousSettings ??= matchesBackend ? stored?.previousSettings : undefined
+    const nativeReport = lastReport(rows, adapter.reportTag)
+    const directory = await (ctx.dataDir ??= dataDirectory($).catch(err => { ctx.dataDir = undefined; throw err }))
+    const { saved, report } = await loadSavedAgent($, directory, agentId, adapter.id, adapter === ctx.adapters[0], nativeReport,
+      () => notice($, agentId, `Could not read the saved ${adapter.label} report for recovery.`))
+    state.stored = saved
+    state.report = report
+    state.sessionName = saved.metadata?.sessionName
+    state.threadId = saved.metadata?.threadId ?? adapter.threadIdFromReport(saved.metadataInFile ? nativeReport : report)
+    state.previousSettings ??= saved.metadata?.previousSettings
   }
   return state
 }
 
-async function saveState($: $, agentId: string, state: AgentState, report = state.stored?.report) {
+function saveState($: $, agentId: string, state: AgentState, report?: string) {
   const { threadId, sessionName, previousSettings } = state
-  const stored = state.stored
-  const sameMetadata = stored?.backend === state.backend.id && stored.threadId === threadId && stored.sessionName === sessionName &&
-    JSON.stringify(stored.previousSettings) === JSON.stringify(previousSettings)
-  if (sameMetadata && stored.report === report) return
-  const updated = { threadId, sessionName, report, previousSettings, backend: state.backend.id }
-  try {
-    await $.store.set(`agent:${agentId}`, updated)
-    state.stored = updated
-  } catch (err) {
-    if (!sameMetadata) throw err
-    await notice($, agentId, `Could not save the ${state.backend.label} report for recovery.`)
-  }
+  return saveAgent($, agentId, state.stored!, { threadId, sessionName, previousSettings, backend: state.backend.id }, report,
+    () => notice($, agentId, `Could not save the ${state.backend.label} report for recovery.`))
 }
 
 async function notice($: $, agentId: string, text: string) {
@@ -177,19 +168,40 @@ async function notice($: $, agentId: string, text: string) {
     .catch(() => undefined)
 }
 
-/** Hands Claude's message to the running backend turn, or keeps it for the next. */
-function steer($: $, state: AgentState, text: string): Promise<SteerResult> {
+/** Flushes buffered instructions before offering a newly arrived one. */
+function steer($: $, state: AgentState, text?: string): Promise<SteerResult> {
   const queue = state.pending
-  const send = async (): Promise<SteerResult> => {
+  const owned = () => state.pending === queue && state.live
+  const offer = async (runner: Runner, message: string): Promise<SteerResult> => {
+    runner.steerInFlight = true
+    const { status } = await post($, runner.socket, '/steer', { text: message })
+    runner.steerInFlight = false
     if (state.pending !== queue) return 'stopped'
+    if (status === 200 || status === 202) return 'steered'
+    if (status !== 409) {
+      runner.unconfirmedSteers++
+      return 'unconfirmed'
+    }
+    if (!owned() || state.runner !== runner) return 'stopped'
+    runner.deferSteers = true
+    return 'pending'
+  }
+  const send = async (): Promise<SteerResult> => {
+    if (!owned()) return 'stopped'
     const runner = state.runner
     if (runner?.ready && !runner.ended && !runner.deferSteers) {
-      const { status, text: body } = await post($, runner.socket, '/steer', { text })
-      if (state.pending !== queue) return 'stopped'
-      if (status === 200 || status === 202) return 'steered'
-      if (status === 409 && jsonField(body, 'deferToNextTurn') === true) runner.deferSteers = true
+      while (queue.length && !runner.deferSteers) {
+        const buffered = queue.shift()!
+        const outcome = await offer(runner, buffered)
+        if (!owned() || state.runner !== runner) return 'stopped'
+        if (outcome === 'pending') queue.unshift(buffered)
+      }
+      if (text !== undefined && !runner.deferSteers) {
+        const outcome = await offer(runner, text)
+        if (outcome !== 'pending') return outcome
+      }
     }
-    queue.push(text)
+    if (text !== undefined) queue.push(text)
     return 'pending'
   }
   return state.steering = state.steering ? state.steering.then(send) : send()
@@ -252,11 +264,12 @@ async function startRun(
   await state.stopping
   await awaitSpawn($, ctx, agentId)
   const facts = ctx.spawns.get(agentId) ?? { backend: adapter.id, description }
-  const cwd = facts.cwd ?? (await $.session.cwd())
+  const cwd = facts.cwd ?? state.cwd ?? (await $.session.cwd())
   const socket = await controlSocket($)
   if (signal.aborted || state.pending !== queue) throw new Error('aborted')
 
   const intent = adapter.parseIntent(input)
+  if (intent.fresh) releaseSessions(ctx, agentId)
   const threadId = intent.fresh ? undefined : state.threadId
   const continuing = Boolean(threadId)
   if (threadId) {
@@ -293,8 +306,7 @@ async function startRun(
   const stream = $.process.spawn({ argv: helperArgv($, adapter), input: JSON.stringify(request), cwd })
   const runner: Runner = new Runner(stream, socket, () => {
     // Messages that came while the helper started: the turn takes them first.
-    if (state.runner !== runner) return
-    for (const text of queue.splice(0)) void steer($, state, text)
+    if (state.runner === runner && queue.length) void steer($, state)
   })
   runner.settings = adapter.continuationSettings?.(request)
   if (continuing || !state.threadId) state.previousSettings = runner.settings
@@ -307,9 +319,16 @@ function releaseSessions(ctx: BridgeState, agentId: string) {
   for (const [key, holder] of ctx.busySessions) if (holder === agentId) ctx.busySessions.delete(key)
 }
 
+function detachRunner(ctx: BridgeState, agentId: string, state: AgentState, closing: Promise<void>, retain?: string[]) {
+  state.runner = undefined
+  state.stopping = closing.then(() => {
+    if (state.pending !== retain) releaseSessions(ctx, agentId)
+    state.stopping = undefined
+  })
+}
+
 function stopRun(ctx: BridgeState, agentId: string, state: AgentState) {
   const runner = state.runner
-  state.runner = undefined
   state.live = false
   state.pending = []
   state.steering = undefined
@@ -319,10 +338,7 @@ function stopRun(ctx: BridgeState, agentId: string, state: AgentState) {
   for (const [id, call] of ctx.mirrored) if (call.agentId === agentId) ctx.mirrored.delete(id)
   state.started.clear()
   if (runner) {
-    state.stopping = runner.stop().then(() => {
-      releaseSessions(ctx, agentId)
-      state.stopping = undefined
-    })
+    detachRunner(ctx, agentId, state, runner.stop())
   } else if (!state.stopping) {
     releaseSessions(ctx, agentId)
   }
@@ -346,6 +362,8 @@ function takeUsage(state: AgentState): TurnUsage | null {
 
 const callId = (adapter: BackendAdapter) =>
   `${adapter.callPrefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
+
+const messageSummary = (summary: unknown, text: string) => String(summary || text.split('\n')[0]!.slice(0, 80))
 
 /**
  * Streams the running backend turn into this step: messages as text,
@@ -463,7 +481,7 @@ async function* streamRun(
             `${question}\n\nIf the task context answers this question, reply directly. Ask the user only for decisions or information you cannot determine.\n` +
             `Reply to subagent ${agentId} with SendMessage. Start the message with @bridge-answer ${questionId} on its own line, ` +
             'followed by the JSON answer object described above, or null to decline.'
-          const summary = String(event.summary || question.split('\n')[0]!.slice(0, 80))
+          const summary = messageSummary(event.summary, question)
           const id = yield* yieldTool('SendMessage', { to: 'main', message, summary })
           state.calls.set(id, { questionId })
           break
@@ -478,7 +496,7 @@ async function* streamRun(
           const message = String(args.message ?? '')
           const input =
             tool === 'SendMessage'
-              ? { to: String(args.to || 'main'), message, summary: String(args.summary || message.split('\n')[0]!.slice(0, 80)) }
+              ? { to: String(args.to || 'main'), message, summary: messageSummary(args.summary, message) }
               : {}
           const id = yield* yieldTool(tool, input)
           state.calls.set(id, { callId: String(event.callId) })
@@ -516,32 +534,42 @@ async function* streamRun(
 
     // Resolve instructions already sent to the helper before deciding whether
     // this report needs a follow-up. Later instructions go straight to its queue.
-    if (final && !final.halt && state.steering) {
+    const completed = final?.status === 'completed' && !final.halt
+    if (completed) {
+      let steering: AgentState['steering']
       runner.deferSteers = true
-      await state.steering
-      if (state.runner !== runner || signal.aborted) throw new Error('aborted')
+      while ((steering = state.steering)) {
+        await steering
+        if (state.runner !== runner || signal.aborted) throw new Error('aborted')
+        if (steering === state.steering) break
+      }
     }
-    runner.stop()
-    state.runner = undefined
+    state.steering = undefined
     state.calls.clear()
     const thread = runner.thread
-    let report = final
-      ? adapter.formatReport(final, thread)
-      : `⚠ ${$.plugin.name} could not run ${adapter.label}: ${failure ?? 'the helper ended without a result'}` +
-        (runner.stderr.trim() ? `\n\n${runner.stderr.trim()}` : '')
+    let report = adapter.formatReport(final ?? {
+      status: 'failed',
+      text: '',
+      error: [failure ?? 'the helper ended without a result', runner.stderr.trim()].filter(Boolean).join('\n\n'),
+    }, thread)
     if (state.carried) report = `${state.carried}\n\n---\n\n${report}`
+    const unconfirmed = runner.unconfirmedSteers + Number(runner.steerInFlight)
+    if (unconfirmed) report += `\n\n(${unconfirmed} message(s) from Claude have unconfirmed delivery.)`
 
-    if (final?.halt) {
-      const dropped = state.pending.length
-      state.pending = []
-      state.steering = undefined
+    const queue = state.pending
+    if (final?.deferredSteers?.length) queue.unshift(...final.deferredSteers)
+    if (!completed) {
+      const dropped = queue.length
+      queue.length = 0
       if (dropped > 0) report += `\n\n(${dropped} queued message(s) from Claude were not run because ${adapter.label} stopped.)`
     }
 
     // Messages that came as the turn ended run one more turn, in this same step.
-    if (final && !final.halt && state.pending.length > 0 && state.threadId) {
+    const followUp = completed && queue.length > 0 && !!state.threadId
+    detachRunner(ctx, agentId, state, runner.finish(), followUp ? queue : undefined)
+    if (followUp) {
       state.carried = report
-      const input = state.pending.splice(0).join('\n\n')
+      const input = queue.splice(0).join('\n\n')
       await startRun($, ctx, adapter, agentId, '', input, state, signal)
       continue
     }
@@ -549,8 +577,13 @@ async function* streamRun(
     state.carried = undefined
     state.report = report
     state.live = false
-    releaseSessions(ctx, agentId)
-    await saveState($, agentId, state, report)
+    try {
+      await saveState($, agentId, state, report)
+    } catch (err) {
+      throw new Error(`${err instanceof Error ? err.message : String(err)}\n\n${report}`)
+    }
+    if (state.pending !== queue || signal.aborted) throw new Error('aborted')
+    if (!completed) state.pending = []
     const usage = takeUsage(state)
     if (viaHandback) {
       const input = { message: report }
@@ -586,8 +619,8 @@ async function answerMirrored($: $, ctx: BridgeState, e: { tool_use_id: string; 
       throw err
     }
   }
-  const adapter = adapterByCallId(ctx, e.tool_use_id)
-  if (adapter) return { deny: `${$.plugin.name} lost the result of this ${adapter.label} call` }
+  const lost = lostCall($, ctx, e.tool_use_id)
+  if (lost) return lost
   if (e.agentId) {
     const agent = await resolveAgent($, ctx, e.agentId)
     if (agent) return { deny: `${$.plugin.name}: a ${agent.adapter.label} agent runs no Claude tool of its own.` }
@@ -614,9 +647,9 @@ async function answerCalls($: $, state: AgentState, rows: readonly Row[]) {
   }
 }
 
-function catchLost($: $, ctx: BridgeState, e: { tool_use_id: string }, next: (e: unknown) => unknown) {
-  const adapter = adapterByCallId(ctx, e.tool_use_id)
-  return adapter ? { deny: `${$.plugin.name} lost the result of this ${adapter.label} call` } : next(e)
+function lostCall($: $, ctx: BridgeState, toolUseId: string) {
+  const adapter = adapterByCallId(ctx, toolUseId)
+  if (adapter) return { deny: `${$.plugin.name} lost the result of this ${adapter.label} call` }
 }
 
 export const registerBridge = (
@@ -649,12 +682,8 @@ export const registerBridge = (
   }).catch(($, e, next) => next(e))
 
   // A mirrored call already ran inside the backend: answer it with its outcome.
-  on('tool.call', { tool: 'Bash' }, ($, e, next) => answerMirrored($, ctx, e, next.signal, () => next(e)) as never)
-    .catch(($, e, next) => catchLost($, ctx, e, next as (e: unknown) => unknown) as never)
-  on('tool.call', { tool: 'Edit' }, ($, e, next) => answerMirrored($, ctx, e, next.signal, () => next(e)) as never)
-    .catch(($, e, next) => catchLost($, ctx, e, next as (e: unknown) => unknown) as never)
-  on('tool.call', { tool: 'Write' }, ($, e, next) => answerMirrored($, ctx, e, next.signal, () => next(e)) as never)
-    .catch(($, e, next) => catchLost($, ctx, e, next as (e: unknown) => unknown) as never)
+  on('tool.call', { tool: ['Bash', 'Edit', 'Write'] }, ($, e, next) => answerMirrored($, ctx, e, next.signal, () => next(e)) as never)
+    .catch(($, e, next) => (lostCall($, ctx, e.tool_use_id) ?? next(e)) as never)
 
   // A SendMessage the bridge makes for a backend was the backend's own decision,
   // which no request of Claude's model carries for auto mode's classifier to judge.
@@ -684,6 +713,7 @@ export const registerBridge = (
       })
       stateOf(ctx, agentId, adapter).live = true
       ctx.spawnWaiters.get(agentId)?.resolve()
+      ctx.spawnWaiters.delete(agentId)
     }
     return result
   }).catch(($, e, next) => next(e))
@@ -703,12 +733,7 @@ export const registerBridge = (
     if (!state?.live) return next(e)
     const outcome = await steer($, state, e.text)
     if (outcome === 'stopped') return { isDelivered: false, reason: 'The bridged run stopped before delivery.' }
-    if (outcome === 'pending' && !state.live) {
-      // The report went out meanwhile: deliver as to any finished agent.
-      const index = state.pending.lastIndexOf(e.text)
-      if (index >= 0) state.pending.splice(index, 1)
-      return next(e)
-    }
+    if (outcome === 'unconfirmed') return { isDelivered: false, reason: 'Delivery could not be confirmed. The subagent may have received the message.' }
     return { isDelivered: true }
   }).catch(($, e, next) => next(e))
 
@@ -748,9 +773,7 @@ export const registerBridge = (
         const runner = state.runner
         await answerCalls($, state, rows)
         if (state.runner !== runner || next.signal.aborted) throw new Error('aborted')
-        const retry = runner.ready && !runner.deferSteers ? state.pending.splice(0) : []
-        const waiting = [...retry, ...newInstructions(rows, messages)]
-        for (const text of waiting) {
+        for (const text of newInstructions(rows, messages)) {
           await steer($, state, text)
           if (state.runner !== runner || next.signal.aborted) throw new Error('aborted')
         }
@@ -788,10 +811,11 @@ export const registerBridge = (
   })
 
   // An agent stopped between its steps leaves no step to end its backend turn.
-  on('turn.complete', async ($, e, next) => {
-    const state = e.agentId ? ctx.states.get(e.agentId) : undefined
+  on('turn.complete', ($, e, next) => {
+    if (!e.agentId || !e.isAborted) return next(e)
+    const state = ctx.states.get(e.agentId)
     const { turnId } = e as { turnId?: string }
-    if (state?.live && e.isAborted && (turnId === undefined || turnId === state.turnId)) stopRun(ctx, e.agentId!, state)
+    if (state?.live && (turnId === undefined || turnId === state.turnId)) stopRun(ctx, e.agentId, state)
     return next(e)
   })
 

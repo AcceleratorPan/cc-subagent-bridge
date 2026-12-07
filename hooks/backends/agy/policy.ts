@@ -1,6 +1,7 @@
 // Pure rules of the AGY backend: `@agy` directive, session names, and
 // ceiling-based sandbox/permission resolution.
 
+import { isSet } from '../shared'
 export { NAME_PREFIX, sessionName, slug } from '../shared'
 
 export const AGENT_NAME = 'agy'
@@ -62,7 +63,6 @@ export function parseDirective(text: string): { directive: Directive; body: stri
   return { directive, body: text.slice(match[0].length).replace(/^\s*\n/, '') }
 }
 
-const isSet = (value: string | undefined) => value !== undefined && value !== '' && value !== 'inherit'
 
 function baselineFor(permissionMode: string | undefined): { sandbox: Sandbox; permission: Permission } {
   switch (permissionMode) {

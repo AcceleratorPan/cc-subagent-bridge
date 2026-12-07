@@ -24,7 +24,7 @@ function deferred() {
   return { promise, resolve }
 }
 
-function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false) {
+function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, files?: Map<string, string>) {
   const handlers = new Map<string, (...args: any[]) => any>()
   register(((name: string, ...args: any[]) => {
     handlers.set(name, args.at(-1))
@@ -33,6 +33,8 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false) 
 
   const opened = new Map<string, ReturnType<typeof deferred>>()
   const finish = new Map<string, ReturnType<typeof deferred>>()
+  const initializations = new Map<string, { entered: ReturnType<typeof deferred>; finish: ReturnType<typeof deferred> }>()
+  const exits = new Map<string, { entered: ReturnType<typeof deferred>; finish: ReturnType<typeof deferred> }>()
   const rows = new Map<string, Row[]>()
   const apiRows = new Map<string, ApiMessage[]>()
   const history: (number | undefined)[] = []
@@ -46,13 +48,26 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false) 
   const final = new Map<string, Record<string, unknown>>()
   const failBeforeThread = new Set<string>()
   const storeWrites: unknown[] = []
-  const storeFailures = { read: false, report: false, metadata: false }
+  const storeFailures = { read: false, report: false, metadata: false, full: false }
+  const fileFailures = new Map<string, string>()
+  const fileReads: string[] = []
+  const fileWrites: string[] = []
+  const listed = new Map<string, { type: string; id: string; description: string; cwd: string }>()
+  const spawnClock = { calls: 0, entered: deferred(), wait: undefined as Promise<void> | undefined }
   const steps = new Map<string, number>()
-  const questions = new Map<string, { questionId: string; text: string; summary: string; answered: ReturnType<typeof deferred> }>()
+  const questions = new Map<string, {
+    questionId: string; text: string; summary: string; answered: ReturnType<typeof deferred>; commandRunning: boolean
+  }>()
   const answers: { questionId: string; answer: unknown }[] = []
   const host = (agent: string) => ({
     plugin: { name: 'cc-subagent-bridge', root: '.' },
     env: { get: async () => undefined },
+    agent: { list: async () => [...listed.values()] },
+    clock: { sleep: async () => {
+      spawnClock.calls++
+      spawnClock.entered.resolve()
+      return spawnClock.wait
+    } },
     session: {
       messages: async ({ as, last }: { as?: string; last?: number }) => {
         history.push(last)
@@ -73,11 +88,28 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false) 
         return store.get(key)
       },
       set: async (key: string, value: { report?: string }) => {
+        if (storeFailures.full) throw new Error('Store limit exceeded')
         if (value.report ? storeFailures.report : storeFailures.metadata) throw new Error('Cannot write store')
         storeWrites.push(value)
         store.set(key, value)
       },
     },
+    ...(files && { fs: {
+      read: async (path: string) => {
+        fileReads.push(path)
+        if (fileFailures.has(path)) throw new Error(fileFailures.get(path))
+        if (!files.has(path)) throw new Error(`test: $.fs.read(${path}) failed: ENOENT`)
+        return files.get(path)
+      },
+      write: async (path: string, text: string) => { files.set(path, text) },
+      rename: async (from: string, to: string) => {
+        if (fileFailures.has(to)) throw new Error(fileFailures.get(to))
+        files.set(to, files.get(from)!)
+        files.delete(from)
+        fileWrites.push(to)
+      },
+      remove: async (path: string) => { files.delete(path) },
+    } }),
     http: {
       fetch: async (url: string, params: { body: string }) => {
         if (url.endsWith('/session-claim')) {
@@ -104,6 +136,7 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false) 
       },
     },
     process: {
+      ...(files && { hookEnv: async () => ({ CLAUDE_PLUGIN_DATA: '/private/plugin-data' }) }),
       spawn({ input }: { input: string }) {
         const request: Request = JSON.parse(input)
         requests.push(request)
@@ -111,6 +144,12 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false) 
         const id = request.sessionId ?? (request.reuseName ? sessions.get(nameKey) : undefined) ?? `session-${requests.length}`
         const chunk = (event: object) => ({ stream: 'stdout', text: JSON.stringify(event) + '\n' })
         return (async function* () {
+          const starting = initializations.get(agent)
+          if (starting) {
+            initializations.delete(agent)
+            starting.entered.resolve()
+            await starting.finish.promise
+          }
           yield chunk({ type: 'ready' })
           yield chunk({ type: 'session-claim', threadId: id })
           if (!ack.get(agent)) {
@@ -140,12 +179,23 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false) 
           }
           const question = questions.get(agent)
           if (question) {
-            const { questionId, text, summary, answered } = question
+            const { questionId, text, summary, answered, commandRunning } = question
+            const command = { id: 'backend-command', command: 'Check settings' }
+            if (commandRunning) yield chunk({ type: 'command-start', ...command })
             yield chunk({ type: 'question', questionId, text, summary })
             await answered.promise
+            if (commandRunning) yield chunk({ type: 'command', ...command, status: 'completed', exitCode: 0, output: 'Answered' })
           }
           await finish.get(agent)?.promise
-          yield chunk({ type: 'final', status: 'completed', text: 'Done', ...final.get(agent) })
+          const result = final.get(agent)
+          if (result?.deferredSteers) final.delete(agent)
+          yield chunk({ type: 'final', status: 'completed', text: 'Done', ...result })
+          const exiting = exits.get(agent)
+          if (exiting) {
+            exits.delete(agent)
+            exiting.entered.resolve()
+            await exiting.finish.promise
+          }
         })()
       },
     },
@@ -156,6 +206,13 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false) 
     const chunks = []
     for await (const chunk of handlers.get('turn.step')!(host(agent), { agentId: agent, turnId: agent, index: 0 }, next)) chunks.push(chunk)
     return chunks
+  }
+
+  function pause(pauses: typeof exits, agent: string) {
+    const entered = deferred()
+    const finish = deferred()
+    pauses.set(agent, { entered, finish })
+    return { ready: entered.promise, finish: finish.resolve }
   }
 
   return {
@@ -169,14 +226,19 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false) 
     toolResults,
     storeWrites,
     storeFailures,
+    fileFailures,
+    fileReads,
+    fileWrites,
+    listed,
+    spawnClock,
     steer,
     final,
     failBeforeThread,
     sessions,
     answers,
     step,
-    ask(agent: string, questionId: string, text: string, summary: string) {
-      questions.set(agent, { questionId, text, summary, answered: deferred() })
+    ask(agent: string, questionId: string, text: string, summary: string, commandRunning = false) {
+      questions.set(agent, { questionId, text, summary, answered: deferred(), commandRunning })
     },
     toolResult(agent: string, toolUseId: string, isError?: true) {
       rows.set(agent, [
@@ -186,10 +248,10 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false) 
         },
       ])
     },
-    async spawn(agent: string, prompt: string, cwd = '/repo') {
+    async spawn(agent: string, prompt: string, cwd = '/repo', permissionMode = 'default') {
       rows.set(agent, [row('user', prompt)])
       await handlers.get('agent.spawn')!(host(agent), {
-        subagentType: 'cc-subagent-bridge:agy', description: agent, permissionMode: 'default', cwd,
+        subagentType: 'cc-subagent-bridge:agy', description: agent, permissionMode, cwd,
       }, async () => ({ agentId: agent }))
     },
     hold(agent: string) {
@@ -199,6 +261,8 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false) 
       finish.set(agent, done)
       return { ready: ready.promise, finish: done.resolve }
     },
+    holdInitialization: (agent: string) => pause(initializations, agent),
+    holdExit: (agent: string) => pause(exits, agent),
     followUp(agent: string, prompt: string) {
       rows.set(agent, [row('assistant', 'Prior result'), row('user', prompt)])
     },
@@ -213,8 +277,9 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false) 
       const next = Object.assign(() => ({ native: true }), { signal: new AbortController().signal })
       return handlers.get('tool.call')!(host(agent), { tool_use_id }, next)
     },
-    stop(agent: string) {
-      return handlers.get('turn.complete')!(host(agent), { agentId: agent, turnId: agent, isAborted: true }, () => {})
+    stop(agentId?: string) {
+      const turnId = agentId ?? 'main'
+      return handlers.get('turn.complete')!(host(turnId), { agentId, turnId, reason: 'aborted', isAborted: true }, () => {})
     },
   }
 }
@@ -269,6 +334,97 @@ test('a named continuation owns the session until it finishes, and another cwd c
   expect(host.requests[3]?.sessionId).toBe('session-1')
 })
 
+test('a report can be delivered before exit while follow-ups wait for the same helper to exit', async () => {
+  const host = bridge()
+  await host.spawn('a', '@agy name=shared\nSummarize.')
+  const exiting = host.holdExit('a')
+  const report = await host.turn('a')
+  expect(report).toContain('Done')
+  await exiting.ready
+  try {
+    host.followUp('a', 'Resume the conversation.')
+    const follow = host.turn('a')
+    await host.spawn('b', 'Different session.')
+    await host.turn('b')
+    expect(host.requests.map(({ input }) => input)).toEqual(['Summarize.', 'Different session.'])
+    exiting.finish()
+    expect(await follow).toContain('Done')
+    expect(host.requests[2]).toMatchObject({ sessionId: 'session-1', input: 'Resume the conversation.' })
+  } finally {
+    exiting.finish()
+  }
+})
+
+test('TaskStop during an exit wait discards queued work and eventually releases the session', async () => {
+  const host = bridge()
+  await host.spawn('a', '@agy name=shared\nSummarize.')
+  const active = host.hold('a')
+  const exiting = host.holdExit('a')
+  const running = host.turn('a')
+  await active.ready
+  expect(await host.send('a', 'Queued instruction.')).toEqual({ isDelivered: true })
+  active.finish()
+  await exiting.ready
+  try {
+    expect(host.requests.length).toBe(1)
+    await host.stop('a')
+    await host.spawn('b', '@agy name=shared\nWork while the old helper exits.')
+    await host.turn('b')
+    expect(host.requests[1]?.reuseName).toBe(false)
+  } finally {
+    exiting.finish()
+    expect(await running).toBe('')
+  }
+  host.followUp('a', 'Resume without queued work.')
+  await host.turn('a')
+  expect(host.requests[2]).toMatchObject({ sessionId: 'session-1', input: 'Resume without queued work.' })
+})
+
+test('a queued fresh session releases the previous session once its helper exits', async () => {
+  const host = bridge()
+  await host.spawn('a', '@agy name=shared\nSummarize.')
+  const previous = host.hold('a')
+  const exiting = host.holdExit('a')
+  const running = host.turn('a')
+  await previous.ready
+  expect(await host.send('a', '@agy new\nStart a different task.')).toEqual({ isDelivered: true })
+  previous.finish()
+  await exiting.ready
+  const next = host.hold('a')
+  exiting.finish()
+  await next.ready
+  try {
+    await host.spawn('b', '@agy name=shared\nResume the old session.')
+    await host.turn('b')
+    expect(host.requests[2]?.reuseName).toBe(true)
+  } finally {
+    next.finish()
+    await running
+  }
+})
+
+test('existing agents wait at most once and newly spawned agents retain late host facts', async () => {
+  const host = bridge(new Map([['agent:a', { backend: 'agy', threadId: 'restored', previousSettings: { sandbox: 'read-only' } }]]))
+  const info = { type: 'cc-subagent-bridge:agy', id: 'a', description: 'Restore', cwd: '/restored' }
+  host.listed.set(info.id, info)
+  host.rows.set(info.id, [row('user', 'Continue.')])
+  await host.turn(info.id)
+  host.followUp(info.id, 'Continue again.')
+  await host.turn(info.id)
+  expect(host.spawnClock.calls).toBe(1)
+  expect(host.requests[1]).toMatchObject({ sessionId: 'restored', cwd: '/restored', sandbox: 'read-only' })
+
+  const fresh = bridge()
+  fresh.listed.set('a', { ...info, cwd: '/untimely-list-cwd' })
+  fresh.rows.set('a', [row('user', 'Inspect.')])
+  fresh.spawnClock.wait = deferred().promise
+  const running = fresh.turn('a')
+  await fresh.spawnClock.entered.promise
+  await fresh.spawn('a', 'Inspect.', '/actual-worktree', 'plan')
+  expect(await running).toContain('Done')
+  expect(fresh.requests[0]).toMatchObject({ cwd: '/actual-worktree', sandbox: 'read-only', permission: 'read-only' })
+})
+
 test('a tightened ceiling survives a helper failure before the next thread event', async () => {
   const store = new Map<string, unknown>()
   const first = bridge(store)
@@ -282,6 +438,32 @@ test('a tightened ceiling survives a helper failure before the next thread event
   await restored.spawn('a', 'Continue.')
   await restored.turn('a')
   expect(restored.requests[0]).toMatchObject({ sessionId: 'session-1', sandbox: 'read-only', permission: 'read-only' })
+})
+
+test('a persistence failure during terminal failure reports the original failure and discarded work', async () => {
+  const files = new Map<string, string>()
+  const host = bridge(undefined, false, files)
+  await host.spawn('a', 'Summarize.')
+  await host.turn('a')
+  host.followUp('a', '@agy sandbox=read-only\nCheck the summary.')
+  host.failBeforeThread.add('a')
+  const starting = host.holdInitialization('a')
+  host.fileFailures.set('/private/plugin-data/agents/agy-a.json', 'Cannot write restrictive settings')
+  const running = host.turn('a')
+  await starting.ready
+  const steering = deferred()
+  host.steer.set('a', async () => { await steering.promise; return { status: 0 } })
+  expect(await host.send('a', 'In-flight startup message.')).toEqual({ isDelivered: true })
+  expect(await host.send('a', 'First unsubmitted message.')).toEqual({ isDelivered: true })
+  expect(await host.send('a', 'Second unsubmitted message.')).toEqual({ isDelivered: true })
+  starting.finish()
+  const report = await running
+  steering.resolve()
+  expect(report).toContain('Cannot write restrictive settings')
+  expect(report).toContain('failed to initialize session')
+  expect(report).toContain('1 message(s) from Claude have unconfirmed delivery')
+  expect(report).toContain('2 queued message(s)')
+  expect(host.requests.length).toBe(2)
 })
 
 test('a helper must claim the resolved ID even when a name uses another cwd spelling', async () => {
@@ -345,6 +527,8 @@ test('returns an outbound result followed by multiple other tools in the transcr
   const chunks = await host.step('a')
   const tools = chunks.filter(chunk => chunk.kind === 'tool')
   expect(tools.map(tool => tool.name)).toEqual(['SendMessage', 'Write', 'Write'])
+  const messageInput = chunks.find(chunk => chunk.kind === 'input')
+  expect(JSON.parse(messageInput.json)).toMatchObject({ to: 'main', summary: 'Progress.' })
   host.rows.set('a', tools.flatMap(({ id, name }) => [
     { ...row('assistant', ''), toolUses: [{ tool_use_id: id, tool: name, input: {}, text: 'Delivered' }] },
     { ...row('user', ''), toolResults: [{ tool_use_id: id, text: 'Delivered' }] },
@@ -390,6 +574,22 @@ test('a steer still awaiting its response when the helper ends is carried to the
   expect(host.requests.map(({ input }) => input)).toEqual(['Summarize.', 'Add a detail.'])
 })
 
+test('helper deferred instructions precede Core deferred instructions, and unknown delivery stays out of both queues', async () => {
+  const host = bridge()
+  await host.spawn('a', 'Summarize.')
+  const hold = host.hold('a')
+  const running = host.turn('a')
+  await hold.ready
+  host.steer.set('a', async () => ({ status: 0 }))
+  expect(await host.send('a', 'Maybe accepted.')).toMatchObject({ isDelivered: false, reason: expect.stringContaining('may have received') })
+  host.steer.delete('a')
+  expect(await host.send('a', 'Core deferred.')).toEqual({ isDelivered: true })
+  host.final.set('a', { deferredSteers: ['Helper deferred.'] })
+  hold.finish()
+  expect(await running).toContain('1 message(s) from Claude have unconfirmed delivery')
+  expect(host.requests.map(({ input }) => input)).toEqual(['Summarize.', 'Helper deferred.\n\nCore deferred.'])
+})
+
 test('unchanged continuation metadata and reports are written once and replayed without transcript history', async () => {
   const store = new Map<string, unknown>()
   const first = bridge(store)
@@ -407,6 +607,44 @@ test('unchanged continuation metadata and reports are written once and replayed 
   await replay.spawn('a', '[handback-request]')
   expect(await replay.turn('a')).toBe(report)
   expect(replay.requests.length).toBe(0)
+})
+
+test('a full legacy store leaves new file-backed agents usable and old reports remain available after partial migration', async () => {
+  const oldReport = 'Old copy.\n\n[cc-subagent-bridge] agy session claude-subagent-a · sessionId expired'
+  const store = new Map([['agent:a', { backend: 'agy', threadId: 'expired', report: oldReport, previousSettings: { sandbox: 'workspace-write' } }]])
+  const files = new Map<string, string>()
+  const fresh = bridge(store, false, files)
+  fresh.storeFailures.full = true
+  await fresh.spawn('b', '@agy sandbox=read-only\nSummarize.')
+  expect(await fresh.turn('b')).toContain('Done')
+  expect(fresh.storeWrites.length).toBe(0)
+  expect(fresh.fileWrites).toEqual(['/private/plugin-data/agents/agy-b.json', '/private/plugin-data/agents/agy-b.report'])
+
+  const meta = '/private/plugin-data/agents/agy-a.json'
+  const report = '/private/plugin-data/agents/agy-a.report'
+  files.set(meta, JSON.stringify({ backend: 'agy', threadId: 'current', previousSettings: { sandbox: 'read-only', permission: 'read-only' } }))
+  const replay = bridge(store, false, files)
+  replay.fileFailures.set(report, 'Cannot read the new report')
+  await replay.spawn('a', '[handback-request]')
+  expect(await replay.turn('a')).toBe(oldReport)
+  replay.followUp('a', 'Continue the correct session.')
+  expect(await replay.turn('a')).toContain('Done')
+  expect(replay.requests[0]).toMatchObject({ sessionId: 'current', sandbox: 'read-only', permission: 'read-only' })
+  expect(files.has(report)).toBe(false)
+  expect([...files.keys()].some(path => path.endsWith('.tmp'))).toBe(false)
+
+  const native = bridge(store, false, files)
+  await native.spawn('a', '[handback-request]')
+  const nativeReport = oldReport.replace('Old copy.', 'Native report.')
+  native.rows.set('a', [row('assistant', nativeReport), row('user', '[handback-request]')])
+  expect(await native.turn('a')).toBe(nativeReport)
+  expect(native.fileReads).toEqual([meta])
+
+  const broken = bridge(store, false, files)
+  broken.fileFailures.set(meta, 'Cannot read the new metadata')
+  await broken.spawn('a', 'Continue.')
+  expect(await broken.turn('a')).toContain('Cannot read the new metadata')
+  expect(broken.requests.length).toBe(0)
 })
 
 test('a native handback remains active when the same turn ranges beyond the opening reminder', async () => {
@@ -496,18 +734,42 @@ test('TaskStop drops queued instructions and ignores late responses from the sto
   expect(host.requests[1]?.input).toBe('New instruction.')
 })
 
-test('a halted turn drops queued instructions without launching another helper', async () => {
+test('aborting the main turn leaves a background subagent running', async () => {
   const host = bridge()
-  host.final.set('a', { status: 'failed', halt: true, error: 'Rate limited' })
   await host.spawn('a', 'Summarize.')
   const hold = host.hold('a')
   const running = host.turn('a')
   await hold.ready
-  await host.send('a', 'A queued follow-up.')
-  hold.finish()
-  expect(await running).toContain('1 queued message(s)')
+  try {
+    await host.stop()
+  } finally {
+    hold.finish()
+  }
+  expect(await running).toContain('Done')
   expect(host.requests.length).toBe(1)
 })
+
+for (const halt of [true, false]) {
+  test(`a terminal failure reports queued instructions before resuming (halt=${halt})`, async () => {
+    const host = bridge()
+    const error = halt ? 'Rate limited' : 'Network retries exhausted'
+    host.final.set('a', { status: 'failed', halt, error })
+    await host.spawn('a', 'Summarize.')
+    const hold = host.hold('a')
+    const running = host.turn('a')
+    await hold.ready
+    await host.send('a', 'A queued follow-up.')
+    hold.finish()
+    const report = await running
+    expect(report).toContain(error)
+    expect(report).toContain('1 queued message(s)')
+    expect(host.requests.length).toBe(1)
+    host.final.delete('a')
+    host.followUp('a', 'Resume the work.')
+    expect(await host.turn('a')).toContain('Done')
+    expect(host.requests[1]).toMatchObject({ sessionId: 'session-1', input: 'Resume the work.' })
+  })
+}
 
 test('a backend question is sent to main with its summary and receives a matching answer in the same run', async () => {
   const host = bridge()
@@ -541,6 +803,25 @@ test('a backend question is sent to main with its summary and receives a matchin
   expect(host.answers).toEqual([{ questionId: 'q1', answer: { choice: 'existing' } }])
   expect(host.requests.length).toBe(1)
   expect(await host.send('a', '@bridge-answer q1\nnull')).toMatchObject({ isDelivered: false })
+})
+
+test('a running command yields to a question it needs answered before it can finish', async () => {
+  const host = bridge()
+  await host.spawn('a', 'Check settings.')
+  host.ask('a', 'q1', 'Which settings?', 'Choose settings', true)
+
+  const started = (await host.step('a')).find(chunk => chunk.kind === 'tool')
+  expect(started?.name).toBe('Bash')
+  expect(await host.mirroredWrite('a', started.id)).toMatchObject({ result: { stdout: expect.stringContaining('still running') } })
+
+  const question = await host.step('a')
+  expect(question.find(chunk => chunk.kind === 'tool')?.name).toBe('SendMessage')
+  expect(JSON.parse(question.find(chunk => chunk.kind === 'input').json).summary).toBe('Choose settings')
+  expect(await host.send('a', '@bridge-answer q1\n{"choice":"existing"}')).toEqual({ isDelivered: true })
+  const completed = (await host.step('a')).find(chunk => chunk.kind === 'tool')
+  expect(completed?.name).toBe('Bash')
+  expect(await host.mirroredWrite('a', completed.id)).toMatchObject({ result: { stdout: 'Answered' } })
+  expect(await host.turn('a')).toContain('Done')
 })
 
 test('a question whose SendMessage fails is declined so the helper can continue', async () => {

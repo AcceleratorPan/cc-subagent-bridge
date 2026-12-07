@@ -596,6 +596,33 @@ describe('agy-agent helper integration (fake-agy)', () => {
     })
   }
 
+  for (const scenario of ['startup-error', 'preempt-old-error', 'preempt-new-error']) {
+    it(`reports the disposition of accepted messages after ${scenario}`, async () => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-steer-failure-'))
+      const socket = path.join(tmp, 'ctrl.sock')
+      const logFile = path.join(tmp, 'fake.jsonl')
+      const startup = scenario === 'startup-error'
+      const resubmitted = scenario === 'preempt-new-error'
+      try {
+        const result = await runHelper({
+          op: 'run', agyPath: FAKE_AGY, cwd: tmp, storePath: path.join(tmp, 'store.json'),
+          controlSocket: socket, steerMode: 'interrupt-and-resend', input: 'Original task.',
+        }, { FAKE_AGY_SCENARIO: scenario, FAKE_AGY_LOG: logFile }, async event => {
+          if (event.type !== (startup ? 'ready' : 'command-start')) return
+          const reply = await postSocket(socket, '/steer', { text: 'Accepted instructions' })
+          assert.equal(reply.status, startup ? 202 : 200)
+        })
+        const terminal = result.events.find(event => event.type === (startup ? 'error' : 'final'))
+        assert.equal(result.code, startup ? 1 : 0)
+        const diagnostic = startup ? terminal.message : terminal.warnings.join('\n')
+        assert.match(diagnostic, resubmitted ? /unknown submission result: 1/ : /not submitted: 1/)
+        assert.equal(readFakeLogs(logFile).filter(entry => entry.event === 'prompt').length, startup ? 0 : resubmitted ? 2 : 1)
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true })
+      }
+    })
+  }
+
   for (const scenario of ['cancel-sigterm', 'cancel-stuck']) {
     it(`returns interrupted and reaps ${scenario} within six seconds of SIGTERM`, async () => {
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-sig-'))
@@ -835,6 +862,34 @@ describe('agy-agent helper integration (fake-agy)', () => {
       assert.equal(override.effort, 'medium')
       const later = thread(await runHelper({ ...request, sessionId }))
       assert.equal(later.effort, 'medium')
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('uses the configured step baseline and saves successful settings even without a returned snapshot', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-config-snapshot-'))
+    const storePath = path.join(tmp, 'store.json')
+    const logFile = path.join(tmp, 'fake.jsonl')
+    const request = { op: 'run', agyPath: FAKE_AGY, cwd: tmp, storePath, input: 'Summarize.' }
+    try {
+      const baseline = await runHelper({ ...request, defaultEffort: 'xhigh', effortStep: -1 })
+      assert.equal(baseline.events.find(event => event.type === 'thread').model, 'gemini-4-neon-high')
+      assert.equal(JSON.parse(fs.readFileSync(storePath, 'utf8')).sessions[0].effort, 'high')
+
+      const env = { FAKE_AGY_SCENARIO: 'no-config-snapshot', FAKE_AGY_LOG: logFile }
+      const result = await runHelper({ ...request, model: 'gemini-4-carbon', effort: 'high' }, env)
+      const thread = result.events.find(event => event.type === 'thread')
+      assert.equal(thread.model, 'gemini-4-carbon')
+      assert.equal(thread.effort, 'high')
+      const persisted = JSON.parse(fs.readFileSync(storePath, 'utf8')).sessions.find(row => row.sessionId === thread.threadId)
+      assert.equal(persisted.model, 'gemini-4-carbon')
+      assert.equal(persisted.effort, 'high')
+
+      const resumed = await runHelper({ ...request, sessionId: thread.threadId }, env)
+      assert.equal(resumed.events.find(event => event.type === 'thread').model, 'gemini-4-carbon')
+      const effortSettings = readFakeLogs(logFile).filter(entry => entry.params?.configId === 'thought_level')
+      assert.deepEqual(effortSettings.map(entry => entry.params.value), ['high', 'high'])
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }

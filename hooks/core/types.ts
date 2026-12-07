@@ -6,8 +6,8 @@ export type StepAnswer = AsyncGenerator<TurnStepChunk, TurnStepResult | void>
 
 /** Core reads only threadId/name/model; any remaining fields belong to the adapter. */
 export type ThreadInfo = { threadId: string; name: string | null; model?: string | null; [key: string]: unknown }
-/** Core reads only status/halt; text/error/usage/warnings are interpreted by adapter.formatReport. */
-export type FinalInfo = { status: string; halt?: boolean; [key: string]: unknown }
+/** Text, error, usage and warnings are interpreted by adapter.formatReport. */
+export type FinalInfo = { status: string; halt?: boolean; deferredSteers?: string[]; [key: string]: unknown }
 
 export type SpawnFacts = {
   backend: string

@@ -10,6 +10,7 @@ if (!process.argv.includes('app-server')) {
 }
 
 const STATE_FILE = process.env.FAKE_CODEX_STATE || path.join(os.tmpdir(), 'cc-subagent-bridge-fake-codex.json')
+const startupSteer = process.env.FAKE_CODEX_STARTUP_STEER
 
 function normCwd(cwd) {
   try {
@@ -71,6 +72,7 @@ function startTurn(params) {
 
   const turn = { threadId, turnId, steered: [], timers: [], interrupted: false, finishSlow: null }
   activeTurn = turn
+  if (startupSteer) return { turn: { id: turnId } }
 
   const finishTurn = (cmdId, cmdLine, cmdOut, exitCode, cmdStatus, durationMs) => {
     if (turn.interrupted) return
@@ -216,6 +218,20 @@ function startTurn(params) {
         finishTurn('native-separate', repeat, 'second\n', 0, 'completed', 1)
       }
     }, 20))
+  } else if (process.env.FAKE_CODEX_CONNECTION === 'close-stdout') {
+    setTimeout(() => process.stdout.write('\n', () => fs.closeSync(1)), 20)
+  } else if (process.env.FAKE_CODEX_CONNECTION === 'final-stderr') {
+    process.stdout.write('\n', () => {
+      fs.closeSync(1)
+      setTimeout(() => process.stderr.write('Final backend diagnostic\n', () => process.exit(17)), 10)
+    })
+  } else if (process.env.FAKE_CODEX_CONNECTION === 'close-stdin') {
+    fs.closeSync(0)
+  } else if (process.env.FAKE_CODEX_CONNECTION === 'reconnecting') {
+    setTimeout(() => {
+      notify('error', { threadId, turnId, willRetry: true, error: { message: 'Connection reset' } })
+      turn.finishSlow = () => finishTurn('reconnected', 'echo reconnected', 'reconnected\n', 0, 'completed', 1)
+    }, 20)
   } else if (text.includes('WAIT_FOR_INTERRUPT')) {
     const cmdId = `cmd_wait_${turnSeq}`
     const cmdLine = "/bin/zsh -lc 'sleep 30'"
@@ -268,6 +284,19 @@ function startTurn(params) {
   }
 
   return { turn: { id: turnId } }
+}
+
+function startupMarker(turn, text) {
+  notify('item/completed', { threadId: turn.threadId, item: { type: 'agentMessage', phase: 'commentary', text } })
+}
+
+function finishStartupTurn(turn, status = 'completed') {
+  notify('item/completed', {
+    threadId: turn.threadId,
+    item: { type: 'agentMessage', text: `Original result: ${turn.steered.join(',')}` },
+  })
+  notify('turn/completed', { threadId: turn.threadId, turn: { id: turn.turnId, status, error: null } })
+  clearActiveTurn()
 }
 
 createInterface({ input: process.stdin }).on('line', line => {
@@ -379,11 +408,47 @@ createInterface({ input: process.stdin }).on('line', line => {
       })
       break
     }
-    case 'turn/start':
-      respond(id, startTurn(params))
+    case 'turn/start': {
+      const started = startTurn(params)
+      if (!startupSteer) {
+        respond(id, started)
+        break
+      }
+      const turn = activeTurn
+      startupMarker(turn, 'turn/start pending')
+      turn.timers.push(setTimeout(() => {
+        notify('turn/started', { threadId: turn.threadId, turn: started.turn })
+        startupMarker(turn, 'turn/started sent')
+      }, 150))
+      turn.timers.push(setTimeout(() => {
+        if (startupSteer === 'start-rejected') {
+          clearActiveTurn()
+          send({ id, error: { code: -32602, message: 'Turn startup rejected' } })
+          return
+        }
+        if (startupSteer === 'early-end') finishStartupTurn(turn)
+        if (startupSteer === 'remote-stop') finishStartupTurn(turn, 'interrupted')
+        respond(id, started)
+      }, 300))
       break
+    }
     case 'turn/steer': {
       const text = (params.input ?? []).map(p => p.text ?? '').join('\n')
+      if (startupSteer && activeTurn) {
+        const turn = activeTurn
+        startupMarker(turn, `turn/steer pending ${text}`)
+        turn.timers.push(setTimeout(() => {
+          if (startupSteer === 'ordered') {
+            turn.steered.push(text)
+            respond(id, {})
+            if (text === 'C') finishStartupTurn(turn)
+          } else {
+            finishStartupTurn(turn)
+            if (startupSteer === 'rejected') send({ id, error: { code: -32603, message: 'no active turn to steer' } })
+          }
+        }, 150))
+        break
+      }
       if (activeTurn) {
         activeTurn.steered.push(text)
         notify('item/completed', {
