@@ -1,14 +1,14 @@
-# cc-codex-bridge
+# cc-subagent-bridge
 
-[![CI](https://github.com/jialelin2007/cc-codex-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/jialelin2007/cc-codex-bridge/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/github/package-json/v/jialelin2007/cc-codex-bridge?filename=.claude-plugin%2Fplugin.json&label=version)](.claude-plugin/plugin.json)
+[![CI](https://github.com/AcceleratorPan/cc-subagent-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/AcceleratorPan/cc-subagent-bridge/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/github/package-json/v/AcceleratorPan/cc-subagent-bridge?filename=.claude-plugin%2Fplugin.json&label=version)](.claude-plugin/plugin.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | 简体中文
 
 一个 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 插件：让 Claude 像使用自己的子智能体一样使用 [OpenAI Codex](https://github.com/openai/codex) 和 Google Antigravity（`agy`），由 Claude 主导协作。
 
-插件不给模型新增任何工具，codex 和 agy 子智能体就是两个普通的 agent 类型（`cc-codex-bridge:codex` 与 `cc-codex-bridge:agy`）：
+插件不给模型新增任何工具，codex 和 agy 子智能体就是两个普通的 agent 类型（`cc-subagent-bridge:codex` 与 `cc-subagent-bridge:agy`）：
 
 - Claude 用原生的 **Agent** 启动它们。
 - 用 **SendMessage** 和它们双向通信：
@@ -38,8 +38,8 @@
 ## 依赖
 
 - **Claude Code 2.1.303 或更新**：插件是一个基于函数钩子的 mod，这套 API 目前是 early access。
-- **codex CLI 0.163 或更新**，并已登录（`codex login`），用于 `cc-codex-bridge:codex`（通过 `codex app-server` 驱动）。
-- **Google Antigravity CLI（`agy`）1.5 或更新**，并已登录（`agy login`），用于 `cc-codex-bridge:agy`（通过 `agy acp --stdio` 驱动，遵循 1x 默认费率，不传递 `--agent`）。
+- **codex CLI 0.163 或更新**，并已登录（`codex login`），用于 `cc-subagent-bridge:codex`（通过 `codex app-server` 驱动）。
+- **Google Antigravity CLI（`agy`）1.5 或更新**，并已登录（`agy login`），用于 `cc-subagent-bridge:agy`（通过 `agy acp --stdio` 驱动，遵循 1x 默认费率，不传递 `--agent`）。
 - **Node.js 18 或更新**，在 `PATH` 上：用来运行和 `codex app-server` / `agy acp` 通信的 helper。
 - **Linux 或 macOS**：在 Linux 和 macOS 上开发和测试。Windows 未测试，因为 helper 通过 Unix socket 接收消息。
 
@@ -48,14 +48,14 @@
 在 Claude Code 里：
 
 ```
-/plugin marketplace add jialelin2007/cc-codex-bridge
-/plugin install cc-codex-bridge@cc-codex-bridge
+/plugin marketplace add AcceleratorPan/cc-subagent-bridge
+/plugin install cc-subagent-bridge@cc-subagent-bridge
 ```
 
 或在 shell 里一步完成：
 
 ```sh
-claude plugin install cc-codex-bridge --marketplace jialelin2007/cc-codex-bridge
+claude plugin install cc-subagent-bridge --marketplace AcceleratorPan/cc-subagent-bridge
 ```
 
 装好后开一个新的 Claude Code 会话，钩子才会加载。安装时会弹出一次设置页，所有设置都可以保持默认（见[配置](#配置)）。
@@ -63,19 +63,19 @@ claude plugin install cc-codex-bridge --marketplace jialelin2007/cc-codex-bridge
 更新或卸载：
 
 ```sh
-claude plugin update cc-codex-bridge@cc-codex-bridge
-claude plugin uninstall cc-codex-bridge@cc-codex-bridge
+claude plugin update cc-subagent-bridge@cc-subagent-bridge
+claude plugin uninstall cc-subagent-bridge@cc-subagent-bridge
 ```
 
-### 从 0.2.x 升级
+### 从 0.2.x / 0.3.x 升级
 
-0.3.0 把仓库、marketplace 和插件都从 `claude-codex-bridge` / `codex-bridge` 改名为 `cc-codex-bridge`，agent 类型随之变为 `cc-codex-bridge:codex`。直接更新不会沿用旧的安装，需要按新名字重装，然后在 `/config` 里重新设置一遍（设置按插件名保存）：
+0.3.0 把插件从 `codex-bridge` 改名为 `cc-codex-bridge`，而 0.4.0 进一步将 marketplace 与插件改名为 `cc-subagent-bridge`（统一涵盖 `cc-subagent-bridge:codex` 与 `cc-subagent-bridge:agy`，报告尾行统一为 `[cc-subagent-bridge]`）。直接更新不会沿用旧插件名的安装，需要按新名字重装，然后在 `/config` 里重新设置一遍（设置按插件名保存）：
 
 ```sh
-claude plugin uninstall codex-bridge@claude-codex-bridge
-claude plugin marketplace remove claude-codex-bridge
-claude plugin marketplace add jialelin2007/cc-codex-bridge
-claude plugin install cc-codex-bridge@cc-codex-bridge
+claude plugin uninstall cc-codex-bridge@cc-codex-bridge   # 或 codex-bridge@claude-codex-bridge
+claude plugin marketplace remove cc-codex-bridge
+claude plugin marketplace add AcceleratorPan/cc-subagent-bridge
+claude plugin install cc-subagent-bridge@cc-subagent-bridge
 ```
 
 codex 会话不受影响，`name=` 仍会续接已有的 `claude-subagent-<name>` 会话。切换前启动的 agent，切换后不能再用 SendMessage 续接。
@@ -90,7 +90,7 @@ Claude 会调用：
 
 ```js
 Agent({
-  subagent_type: "cc-codex-bridge:codex",
+  subagent_type: "cc-subagent-bridge:codex",
   description: "修复 api 测试",
   prompt: "查一下 packages/api 里 `npm test` 为什么失败，并修好。…"
 })
@@ -99,7 +99,7 @@ Agent({
 想让 Claude 主动把任务交给 codex，可以在 `CLAUDE.md` 里加一行：
 
 ```
-Actively use codex subagents (cc-codex-bridge:codex) for self-contained tasks to save Claude usage.
+Actively use codex subagents (cc-subagent-bridge:codex) for self-contained tasks to save Claude usage.
 ```
 
 运行 `/codex` 可以看到本项目的 codex 会话和当前生效的设置；运行 `/agy` 可以看到本项目的 agy 会话、设置与额度摘要（`agy usage`）。
@@ -108,7 +108,7 @@ Actively use codex subagents (cc-codex-bridge:codex) for self-contained tasks to
 
 ```js
 Agent({
-  subagent_type: "cc-codex-bridge:agy",
+  subagent_type: "cc-subagent-bridge:agy",
   description: "检查鉴权中间件",
   effort: "high",
   prompt: "@agy model=gemini-4-carbon-low name=auth-audit sandbox=read-only\n审查 …"
@@ -119,7 +119,7 @@ Agent({
 
 ```js
 Agent({
-  subagent_type: "cc-codex-bridge:codex",
+  subagent_type: "cc-subagent-bridge:codex",
   description: "修复登录超时",
   effort: "high",                      // 可选，映射为 codex 的 reasoning effort
   prompt: "@codex model=gpt-6-astra name=auth-timeout\n修复 …"
@@ -146,19 +146,20 @@ Agent 的 `model` 参数只接受 Claude 模型别名，对 codex 子智能体�
 ### 会话、消息和中断
 
 - codex 的工作目录和 Claude 相同。Agent 传了 `isolation: "worktree"` 时，codex 在那个 worktree 里工作。
-- 从启动到交回报告，`SendMessage({to: <agentId>, message})` 都直接交给 codex：
+- 从启动到交回报告，普通的 `SendMessage({to: <agentId>, message})` 都直接交给 codex：
   - codex 正在跑时，通过 `turn/steer` 立即注入；
   - codex 还在启动、这一轮尚未开始时，消息并入第一轮的输入；
   - codex 这一轮刚结束、报告还没交回时，立刻在同一会话里再跑一轮处理它，两轮的报告合并交回。
 - 子智能体结束后再发消息，会在同一个 codex 线程里开新的一轮。
 - codex 有一个 `send_message` 工具。codex 调用它时，插件在子智能体里发起一次真正的 `SendMessage`（默认发给 `main`，也可以发给其他 agent），结果再交回 codex。
+- **轮内提问。** 将可能需要确认的任务放在后台运行，主 Claude 就能及时回复。桥接将 Codex 的 `requestUserInput` 问题发给主 Claude。Claude 能从上下文回答时直接回复，需要你决定时再向你提问。发给原子智能体的回复以单独一行 `@bridge-answer <questionId>` 开头，下一行放问题要求的 JSON 答案，或用 `null` 拒绝。答案会交给当前正在等待的回合。
 - `TaskStop` 中断正在运行的 codex 这一轮（`turn/interrupt`）。
-- 报告末尾附一行 `[cc-codex-bridge] codex session … · thread … · rollout …`，Claude 可以据此读取 codex 的完整 rollout。
+- 报告末尾附一行 `[cc-subagent-bridge] codex session … · thread … · rollout …`，Claude 可以据此读取 codex 的完整 rollout。
 - `/codex` 列出本项目的 `claude-subagent-*` 会话。在 Codex 里可以用 `codex resume claude-subagent-<name>` 打开其中任意一个。
 
 ### `@agy` 指令
 
-对于 `cc-codex-bridge:agy`，prompt 第一行可以写 `@agy` 指令，每个键都可省略，插件解析后会把这一行剥掉。
+对于 `cc-subagent-bridge:agy`，prompt 第一行可以写 `@agy` 指令，每个键都可省略，插件解析后会把这一行剥掉。
 
 | 键 | 含义 |
 |---|---|
@@ -170,12 +171,13 @@ Agent 的 `model` 参数只接受 Claude 模型别名，对 codex 子智能体�
 
 ### AGY 会话、消息与中断
 
-- agy 的工作目录和 Claude 相同（支持 `isolation: "worktree"`）。本地会话索引保存在 `${XDG_STATE_HOME:-~/.local/state}/cc-codex-bridge/agy-sessions.json`（按 `realpath` 后的工作目录隔离，权限 `0600`）。
+- agy 的工作目录和 Claude 相同（支持 `isolation: "worktree"`）。本地会话索引保存在 `${XDG_STATE_HOME:-~/.local/state}/cc-subagent-bridge/agy-sessions.json`（按 `realpath` 后的工作目录隔离，权限 `0600`）。
 - **运行中发消息（`agySteer`）**：
-  - `queue`（默认）：AGY ACP 原生不支持运行中插话，运行中收到的 `SendMessage` 会在本轮结束后立即作为下一轮续跑，并以 `---` 合并两轮结果返回。
+  - `queue`（默认）：运行中收到的普通 `SendMessage` 会在本轮结束后立即作为下一轮续跑，并以 `---` 合并两轮结果返回。
   - `interrupt-and-resend`：触发 `session/cancel` 取消当前轮，并将原始任务与新消息合并重新发往同一 ACP 会话。
 - **结束后再发消息**：`SendMessage({to: <agentId>, message})` 经 `session/resume` 或 `session/load` 续接同一会话（`load` 的历史回放由回放闸门过滤，不重复镜像工具调用）。
 - **AGY → Claude SendMessage**：`bin/agy/mcp-bridge-server.mjs` 通过 ACP `mcpServers` 挂载本地 stdio MCP，仅暴露 `send_message` 工具，将子智能体消息转发回 Claude。
+- **轮内提问。** AGY 的 ACP 表单问题会发给主 Claude，回复格式与 Codex 相同。即使 `agySteer` 设为 `queue`，答案也会直接交给当前等待的表单。
 - **`TaskStop`**：发送 `session/cancel` 并优雅退出 `agy acp`。
 - **额度 / 登录中止（`halt`）**：遇到 429 额度耗尽或未登录错误（`Authentication required`）时立即停止，不自动重试、不调用 ACP `authenticate`，并丢弃队列中的待续跑消息。
 - **`/agy` 与 `/agy order`**：展示 `agy*` 配置、本项目会话列表、实时 `agy usage` 额度（断网或失败时降级显示 `usage unavailable` 且不阻塞）及插件顺序。建议同一时间最多并发运行 **5 个 agy 子智能体**（与 codex 单独计数）。
@@ -204,7 +206,7 @@ Agent 的 `model` 参数只接受 Claude 模型别名，对 codex 子智能体�
 | `auto` | workspace-write | on-request，交给 codex auto-review |
 | `bypassPermissions` | danger-full-access | never |
 
-子智能体运行时没人能回答 codex 的审批请求或提问，插件会一律拒绝，所以审批只能是 never 或 auto-review。
+桥接采用配置中的审批策略。到达 helper 的审批请求会由桥接拒绝。
 
 #### AGY 配置（保守上限语义）
 
@@ -221,16 +223,16 @@ Agent 的 `model` 参数只接受 Claude 模型别名，对 codex 子智能体�
 
 ### 1x 费率护栏（AGY）
 
-- `bin/agy-agent.mjs` 只通过 `bin/agy/args.mjs#buildAgyArgs` 构造 `agy acp --stdio [--sandbox]` 参数，并强制断言 argv 绝对不包含 `--agent` 或 `-agent`。
+- `bin/agy-agent.mjs` 通过 `bin/agy/args.mjs#buildAgyArgs` 构造 `agy acp --stdio` 启动参数，并断言参数中没有 `--agent` 或 `-agent`。
 - 不写入或修改任何 `.agents/agents/*.md` 自定义智能体文件，也不触发后台 swarm。
 - 禁止调用 ACP `authenticate`；鉴权或 429 错误直接置 `halt: true`，零自动重试。
 
 ## 和其他 mod 一起用（插件顺序）
 
-插件的钩子按 settings.json 里 `enabledPlugins` 的顺序嵌套，排在前面的在外层。codex 的镜像工具调用由 cc-codex-bridge 自己作答，所以只有排在它**前面**的 mod 能看到这些调用。agent-radar、mission-control 这类监测子智能体的 mod 要排在前面，也就是 cc-codex-bridge 应当排在最后：
+插件的钩子按 settings.json 里 `enabledPlugins` 的顺序嵌套，排在前面的在外层。codex/agy 的镜像工具调用由 cc-subagent-bridge 自己作答，所以只有排在它**前面**的 mod 能看到这些调用。agent-radar、mission-control 这类监测子智能体的 mod 要排在前面，也就是 cc-subagent-bridge 应当排在最后：
 
-- `/codex` 的最后一行会说明当前顺序，以及哪些插件排在它后面。
-- `/codex order` 把 cc-codex-bridge 移到 `~/.claude/settings.json` 的 `enabledPlugins` 末尾，重启 Claude Code 后生效。之后再安装新的 mod，可以再运行一次。
+- `/codex`（或 `/agy`）的最后一行会说明当前顺序，以及哪些插件排在它后面。
+- `/codex order`（或 `/agy order`）把 cc-subagent-bridge 移到 `~/.claude/settings.json` 的 `enabledPlugins` 末尾，重启 Claude Code 后生效。之后再安装新的 mod，可以再运行一次。
 
 顺序正确时，这类 mod 看到的 codex 子智能体和原生子智能体一样：启动、结束、每次工具调用、正在运行的命令、命令的成败和耗时、改动的文件。
 
@@ -238,12 +240,12 @@ Agent 的 `model` 参数只接受 Claude 模型别名，对 codex 子智能体�
 
 ```
 Claude
-  │ Agent(subagent_type: "cc-codex-bridge:codex" | "cc-codex-bridge:agy")
+  │ Agent(subagent_type: "cc-subagent-bridge:codex" | "cc-subagent-bridge:agy")
   ▼
 原生子智能体循环
   │ 每次模型请求（turn.step）
   ▼
-cc-codex-bridge 钩子接管并作答，不发给 Claude 模型
+cc-subagent-bridge 钩子接管并作答，不发给 Claude 模型
   ├──▶ node bin/codex-agent.mjs ──▶ codex app-server（JSON-RPC）
   │      turn/start · turn/steer · turn/interrupt · send_message 工具
   └──▶ node bin/agy-agent.mjs   ──▶ agy acp --stdio（ACP JSON-RPC）+ 本地 MCP
@@ -251,7 +253,7 @@ cc-codex-bridge 钩子接管并作答，不发给 Claude 模型
          mcpServers (send_message) ──► 子智能体的 SendMessage
 ```
 
-- 插件是一个 Claude Code mod（函数钩子插件）。它注册 agent 类型 `cc-codex-bridge:codex`，用 `turn.step` 钩子接管这个子智能体的每一次模型请求，改由 codex 回答。
+- 插件是一个 Claude Code mod（函数钩子插件）。它注册 agent 类型 `cc-subagent-bridge:codex` 与 `cc-subagent-bridge:agy`，用 `turn.step` 钩子接管这两个子智能体的每一次模型请求，改由 codex 或 agy 回答。
 - **工作过程和原生子智能体一样可见。** codex 执行的每条命令显示为一次 `Bash` 调用：命令一开始就出现，跑完时填入输出，所以长命令运行期间能看到它正在跑什么。失败的命令和原生 Bash 一样显示为错误（`Exit code N` 加输出）。
   - 文件改动显示为带 diff 的 `Edit`，新建文件显示为 `Write`，删除和移动显示为带路径的 `Bash`。
   - codex 的中间说明显示为子智能体的文字。
@@ -276,19 +278,20 @@ Claude 侧仍有的消耗：
 
 - **codex 的操作不经过 Claude 的权限系统。** codex 用自己的工具干活：shell、apply_patch，以及它自己的 MCP 和 skills。Claude 的权限规则和 PreToolUse 等钩子管不到这些操作，它们只受 codex 自己的沙箱和审批设置约束。
 - **沙箱默认跟随 Claude。** 默认的 `follow-claude` 下，`bypassPermissions` 模式会给 codex `danger-full-access`。想不论 Claude 处于什么模式都给它设上限，可以把 **Codex sandbox** 设为 `workspace-write` 或 `read-only`。`@codex sandbox=` 指令只能收紧这个上限。
-- **镜像出来的工具调用只是记录，不是操作。** 记录里的 Bash / Edit / Write 调用已经在 codex 里执行过了，对它们设置 allow 或 deny 规则拦不住任何东西。
+- **镜像出来的工具调用只是记录，不是操作。** 记录里的 Bash / Edit / Write 调用已经在 codex 或 agy 里执行过了，对它们设置 allow 或 deny 规则拦不住任何东西。
+- **桥接按策略处理 AGY 发出的 ACP 权限请求。** `read-only` 和 `workspace-auto` 会启用终端沙箱，包括用 `agyApproval` 收紧 `bypassPermissions` 的情况。AGY 接受切换到 ACP `plan` 模式后，只读任务才会启动。
 
 报告安全漏洞请见 [SECURITY.md](SECURITY.md)。
 
 ## 已知限制
 
-- codex 能用的 Claude 能力只有 `send_message`，对应原生子智能体的 SendMessage；原生子智能体同样没有 ListAgents。
+- Codex 的 `send_message` 调用和 `requestUserInput` 问题都通过原生子智能体的 `SendMessage` 交给 Claude。
 - codex 的 web 搜索、MCP 调用、计划更新等没有对应的 Claude 工具，在记录里显示为一行文字。
 - `isolation: "remote"` 不适用：远端会话不会加载本机插件。
 - codex 这一轮本身失败时（例如额度用完、模型报错），报告里会写明失败原因，但子智能体在监测 mod 里显示为「完成」而不是「失败」：mod API 目前没有让子智能体以错误结束的方式。
 - codex 用 shell 读文件、搜索时显示为 `Bash`，不会换成 `Read`、`Grep`，所以监测 mod 的文件列表里只有 codex 改动过的文件。
-- mod API、`codex app-server` 和 `agy acp` 都在演进。升级后如有问题，先运行 `claude plugin validate .` 和测试，再[提交 issue](https://github.com/jialelin2007/cc-codex-bridge/issues/new/choose)。
-- **用户本机 agy 放行列表**：如果 `~/.gemini/antigravity-cli/settings.json` 配了 `dangerouslySkipPermissions: true` 或宽泛允许规则，工作区内的工具操作可能由 `agy` 直接执行而不再发出 `session/request_permission`（但 `plan` 模式仍由 ACP 强制生效）。
+- mod API、`codex app-server` 和 `agy acp` 都在演进。升级后如有问题，先运行 `claude plugin validate .` 和测试，再[提交 issue](https://github.com/AcceleratorPan/cc-subagent-bridge/issues/new/choose)。
+- **AGY 沙箱范围。** 在支持终端沙箱的环境中，终端命令受沙箱约束。AGY 仍应用本地权限规则。自动放行的文件操作可能跳过 ACP 审批，`workspace-auto` 的路径检查仅覆盖 AGY 发出的权限请求。 [Antigravity ACP 权限](https://antigravity.google/docs/ide/extensions/acp/#permissions)
 - **跨 Claude 进程续接同一 AGY 会话**：两个不同 Claude 进程同时续接同一个 `@agy name=` 时会驱动同一个 ACP 会话 ID（与 Codex 现状一致）。
 - **文本形式的额度错误**：若模型以普通消息文本而非 RPC 错误返回限流提示，无法程序化触发 `halt`，已通过 agent 描述指示 Claude 遇到额度提示不要重试。
 - **计费倍率无法在 hooks 内直接观测**：通过 argv 静态/运行断言、不写 `.agents/agents` 文件以及定期运行 `agy usage` 核验。
@@ -304,8 +307,8 @@ Claude 侧仍有的消耗：
 从本地目录加载插件，而不是从 marketplace 安装：
 
 ```sh
-git clone https://github.com/jialelin2007/cc-codex-bridge
-claude --plugin-dir ./cc-codex-bridge
+git clone https://github.com/AcceleratorPan/cc-subagent-bridge
+claude --plugin-dir ./cc-subagent-bridge
 ```
 
 校验和测试。没有构建步骤，也不需要 `npm install`，Claude Code 直接运行 TypeScript 钩子。
@@ -340,6 +343,6 @@ node --check bin/*.mjs bin/agy/*.mjs
 
 ## 许可证
 
-[MIT](LICENSE) © Jiale Lin
+[MIT](LICENSE) © AcceleratorPan
 
 本项目是独立的社区项目，与 Anthropic 和 OpenAI 没有关联，也未获得其认可或赞助。Claude 和 Claude Code 是 Anthropic 的商标；OpenAI 和 Codex 是 OpenAI 的商标。

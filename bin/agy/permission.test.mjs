@@ -81,14 +81,20 @@ describe('decidePermission', () => {
     )
   })
 
-  it('resolves symlinked /tmp vs /private/tmp consistently in isInsideCwd', () => {
+  it('resolves workspace paths through aliases and rejects paths outside it', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-perm-sym-'))
     const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-perm-out-'))
     const linkInside = path.join(dir, 'escape-link')
-    fs.symlinkSync(outsideDir, linkInside)
     try {
-      assert.equal(isInsideCwd('/tmp/some-new-file.txt', '/private/tmp'), true)
-      assert.equal(isInsideCwd(path.join(linkInside, 'evil.txt'), dir), false)
+      const outsideChild = path.join(outsideDir, 'child')
+      fs.mkdirSync(outsideChild)
+      fs.symlinkSync(outsideChild, linkInside)
+      fs.symlinkSync(path.join(outsideDir, 'missing.txt'), path.join(dir, 'dangling'))
+      assert.equal(isInsideCwd(path.join(dir, 'some-new-file.txt'), fs.realpathSync(dir)), true)
+      assert.equal(isInsideCwd('..notes', dir), true)
+      assert.equal(isInsideCwd(path.join(linkInside, 'new.txt'), dir), false)
+      assert.equal(isInsideCwd('escape-link/../new.txt', dir), false)
+      assert.equal(isInsideCwd('dangling', dir), false)
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
       fs.rmSync(outsideDir, { recursive: true, force: true })

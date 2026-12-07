@@ -36,9 +36,11 @@ export function handbackActive(api: readonly ApiMessage[]): boolean {
 
 export function lastReport(rows: readonly Row[], tag: string): string | undefined {
   for (let i = rows.length - 1; i >= 0; i--) {
-    const use = rows[i]!.toolUses.find(u => u.tool === HANDBACK)
+    const row = rows[i]!
+    if (row.role !== 'assistant') continue
+    const use = row.toolUses.find(u => u.tool === HANDBACK)
     if (use && typeof use.input.message === 'string') return use.input.message
-    if (tag && rows[i]!.role === 'assistant' && rows[i]!.text.includes(tag)) return rows[i]!.text
+    if (tag && !row.toolUses.length && (row.text.startsWith(tag) || row.text.includes('\n' + tag))) return row.text
   }
   return undefined
 }

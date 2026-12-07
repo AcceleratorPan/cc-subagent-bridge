@@ -1,6 +1,8 @@
 import type { BackendAdapter, CommandContext, FinalInfo, RunContext, RunIntent, ThreadInfo } from '../../core/types'
+import { runFields } from '../shared'
 import {
   AGENT_NAME,
+  type AgyRunSettings,
   type Directive,
   NAME_PREFIX,
   type Options,
@@ -8,13 +10,12 @@ import {
   resolveSettings,
   roleInstructions,
   sessionName,
-  slug,
 } from './policy'
 import { formatReport, threadIdFromReport } from './report'
 
 const FALLBACK_PROMPT =
-  'You stand in for a Google Antigravity (agy) agent served by the cc-codex-bridge plugin, which failed to take over this turn. ' +
-  'Call no tool. Your whole report is: "cc-codex-bridge error: the AGY bridge did not handle this turn; check that the plugin is loaded and that node and agy are on PATH."'
+  'You stand in for a Google Antigravity (agy) agent served by the cc-subagent-bridge plugin, which failed to take over this turn. ' +
+  'Call no tool. Your whole report is: "cc-subagent-bridge error: the AGY bridge did not handle this turn; check that the plugin is loaded and that node and agy are on PATH."'
 
 function describeAgent(rawOptions: Record<string, unknown>): string {
   const options = rawOptions as Options
@@ -26,6 +27,7 @@ function describeAgent(rawOptions: Record<string, unknown>): string {
   return [
     'Delegates a task to Google Antigravity (agy): a separate coding agent working in this same project directory with its own context, which returns one self-contained report.',
     `Use it as any subagent: give a complete brief. ${steerDesc} After it finishes, SendMessage continues the same agy session. TaskStop interrupts it; it can SendMessage you too.`,
+    'Run tasks likely to need clarification in the background.',
     'Optional first line of the prompt: `@agy model=<agy model> name=<name> effort=<low|medium|high|xhigh> sandbox=<read-only|workspace-write> new`, each key optional.',
     `The agy session is named ${NAME_PREFIX}<name> (from \`name\`, else from the description); a \`name\` that already exists in this project resumes that session, and \`new\` starts a fresh one.`,
     "The Agent tool's `effort` sets agy's reasoning effort; its `model` is ignored.",
@@ -41,12 +43,12 @@ export const agyBackend: BackendAdapter = {
   label: 'agy',
   helperPath: 'bin/agy-agent.mjs',
   callPrefix: 'toolu_agybridge_',
-  reportTag: '[cc-agy-bridge]',
+  reportTag: '[cc-subagent-bridge]',
   agentTools: ['Bash', 'Edit', 'Write', 'SendMessage'],
   outboundTools: { send_message: 'SendMessage' },
   command: {
     name: 'agy',
-    description: 'cc-codex-bridge: agy subagent sessions of this project, settings and quota; `order` puts the bridge last',
+    description: 'cc-subagent-bridge: agy subagent sessions of this project, settings and quota; `order` puts the bridge last',
     argumentHint: '[order]',
   },
 
@@ -66,26 +68,26 @@ export const agyBackend: BackendAdapter = {
   buildRunRequest(ctx: RunContext): Record<string, unknown> {
     const options = ctx.options as Options
     const directive = ctx.intent.directive as Directive
+    const previousSettings = ctx.previousSettings as Pick<AgyRunSettings, 'sandbox' | 'permission'> | undefined
     const settings = resolveSettings({
       options,
       directive,
       agentEffort: ctx.agentEffort,
       permissionMode: ctx.facts.permissionMode,
+      previousSettings,
     })
-    const name = sessionName(directive.name ?? (slug(ctx.facts.description || ctx.description) || ctx.agentId))
     return {
-      op: 'run',
+      ...runFields(ctx),
       agyPath: options.agyPath || 'agy',
-      cwd: ctx.cwd,
       sessionId: ctx.continuing ? ctx.threadId : undefined,
-      name: ctx.continuing ? undefined : name,
-      reuseName: !ctx.continuing && directive.name !== undefined && !directive.fresh && !ctx.forceFresh,
       roleInstructions: roleInstructions(),
-      claudeTools: true,
-      input: ctx.intent.body.trim() || ctx.rawInput,
-      controlSocket: ctx.socket,
+      claimSession: true,
       ...settings,
     }
+  },
+
+  continuationSettings(request: Record<string, unknown>) {
+    return { sandbox: request.sandbox, permission: request.permission }
   },
 
   threadNotice(thread: ThreadInfo, name: string | undefined): string {
@@ -123,7 +125,7 @@ export const agyBackend: BackendAdapter = {
     const option = (key: keyof Options, fallback = 'inherit') => options[key] || fallback
 
     const lines = [
-      'cc-codex-bridge AGY settings (/config, conservative upper bounds on top of Claude permissionMode):',
+      'cc-subagent-bridge AGY settings (/config, conservative upper bounds on top of Claude permissionMode):',
       `  agyModel ${option('agyModel')} · agyEffort ${option('agyEffort')} · agySandbox ${option('agySandbox', 'follow-claude')} · agyApproval ${option('agyApproval', 'follow-claude')} · agySteer ${option('agySteer', 'queue')}`,
       `agy subagent sessions in ${ctx.cwd}:`,
       ...(sessions.length
@@ -134,8 +136,8 @@ export const agyBackend: BackendAdapter = {
         ? usageText.trim().split('\n').map(l => `  ${l}`)
         : ['  usage unavailable']),
       ctx.pluginsAfter.length === 0
-        ? 'Plugin order: cc-codex-bridge comes last, so every mod sees agy tool calls.'
-        : `Plugin order: ${ctx.pluginsAfter.join(', ')} come after cc-codex-bridge and see no agy tool calls; /agy order moves it last.`,
+        ? 'Plugin order: cc-subagent-bridge comes last, so every mod sees agy tool calls.'
+        : `Plugin order: ${ctx.pluginsAfter.join(', ')} come after cc-subagent-bridge and see no agy tool calls; /agy order moves it last.`,
     ]
     return { text: lines.join('\n') }
   },

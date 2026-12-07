@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { AcpMapper } from './mapper.mjs'
+import { decidePermission } from './permission.mjs'
 
 // Real T0.3 captured notification sequence (sanitized workspace path)
 const T03_UPDATES = [
@@ -107,6 +108,28 @@ describe('AcpMapper', () => {
     assert.deepEqual(mapper.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'old_1', kind: 'execute', status: 'in_progress', title: 'ls' }), [])
     mapper.endReplay()
     assert.equal(mapper.finish().text, '')
+  })
+
+  it('forgets settled payloads while preserving deduplication and late permission paths', () => {
+    const mapper = new AcpMapper({ replaying: false })
+    const partial = {
+      toolCallId: 'move-1',
+      kind: 'move',
+      rawInput: { Path: '/ws/a.txt', Text: 'unchanged'.repeat(1000) },
+      locations: [{ path: '/ws/a.txt' }],
+      content: [{ type: 'diff', path: '/ws/a.txt', newPath: '/outside/b.txt', oldText: 'old', newText: 'new' }],
+      rawOutput: 'output'.repeat(1000),
+    }
+    const update = { ...partial, sessionUpdate: 'tool_call_update', status: 'completed' }
+    assert.equal(mapper.onUpdate(update)[0].type, 'patch')
+    assert.deepEqual(mapper.onUpdate(update), [])
+    const late = mapper.mergeToolCall({ toolCallId: partial.toolCallId })
+    assert.deepEqual(late.rawInput, { Path: '/ws/a.txt' })
+    assert.deepEqual(late.content, [{ type: 'diff', path: '/ws/a.txt', newPath: '/outside/b.txt' }])
+    assert.deepEqual(late.locations, partial.locations)
+    assert.equal(late.rawOutput, undefined)
+    const options = [{ kind: 'allow_once', optionId: 'allow' }, { kind: 'reject_once', optionId: 'deny' }]
+    assert.equal(decidePermission('workspace-auto', late, options, '/ws').allowed, false)
   })
 
   it('merges incremental tool_call_update fields and enforces declined status', () => {

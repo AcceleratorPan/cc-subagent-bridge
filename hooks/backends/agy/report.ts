@@ -1,4 +1,5 @@
 import type { FinalInfo, ThreadInfo } from '../../core/types'
+import { sessionUsage } from '../shared'
 
 export type AgyUsage = {
   inputTokens: number
@@ -8,19 +9,13 @@ export type AgyUsage = {
   cacheWriteInputTokens?: number
 }
 
-const tokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n))
-
 export function sessionLine(thread: ThreadInfo, usage: AgyUsage | null): string {
   const parts = [`agy session ${thread.name ?? '(unnamed)'}`, `sessionId ${thread.threadId}`]
   const modelEffort = [thread.model, thread.effort].filter(Boolean).join('/')
   if (modelEffort) parts.push(String(modelEffort))
   if (thread.sandbox) parts.push(`sandbox ${String(thread.sandbox)}`)
-  if (usage) {
-    parts.push(
-      `session tokens ${tokens(usage.inputTokens)} in (${tokens(usage.cachedInputTokens)} cached) / ${tokens(usage.outputTokens)} out`,
-    )
-  }
-  return `[cc-agy-bridge] ${parts.join(' · ')}`
+  if (usage) parts.push(sessionUsage(usage))
+  return `[cc-subagent-bridge] ${parts.join(' · ')}`
 }
 
 export function formatReport(final: FinalInfo, thread: ThreadInfo | undefined): string {
@@ -45,7 +40,8 @@ export function formatReport(final: FinalInfo, thread: ThreadInfo | undefined): 
   return thread ? `${report}\n\n${sessionLine(thread, usage)}` : report
 }
 
-/** Extracts the agy sessionId (UUID or non-UUID) from a `[cc-agy-bridge]` report footer. */
+/** Extracts the agy sessionId (UUID or non-UUID) from a `[cc-subagent-bridge]` (or legacy `[cc-agy-bridge]`) report footer. */
 export function threadIdFromReport(report: string | undefined): string | undefined {
-  return report?.match(/\[cc-agy-bridge\][^\n]*\bsessionId (\S+)/)?.[1]
+  const footers = (report ?? '').matchAll(/\[(?:cc-subagent-bridge|cc-agy-bridge)\][^\n]*\bsessionId (\S+)/g)
+  return [...footers].at(-1)?.[1]
 }

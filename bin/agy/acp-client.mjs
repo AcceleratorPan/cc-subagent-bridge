@@ -12,6 +12,7 @@ export class AcpClient {
     this.onRequest = onRequest
     this.stderr = ''
     this.closed = false
+    this.fatalError = null
 
     this.child = spawn(agyPath, safeArgs, {
       cwd,
@@ -19,6 +20,7 @@ export class AcpClient {
       shell: false,
       env: process.env,
     })
+    this.child.stdin.on('error', () => {})
 
     this.onExitHook = () => {
       try {
@@ -27,14 +29,15 @@ export class AcpClient {
     }
     process.on('exit', this.onExitHook)
 
-    this.child.stderr.on('data', chunk => {
-      this.stderr = (this.stderr + chunk.toString('utf8')).slice(-4000)
+    this.child.stderr.setEncoding('utf8').on('data', chunk => {
+      this.stderr = (this.stderr + chunk).slice(-4000)
     })
 
     const rejectAll = err => {
+      if (!this.fatalError) this.fatalError = err
       for (const { timer, reject } of this.pending.values()) {
         if (timer) clearTimeout(timer)
-        reject(err)
+        reject(this.fatalError)
       }
       this.pending.clear()
     }
@@ -43,17 +46,19 @@ export class AcpClient {
       this.child.once('exit', (code, signal) => {
         process.removeListener('exit', this.onExitHook)
         const err = Object.assign(
-          new Error(`agy acp exited (${signal ?? code})${this.stderr.trim() ? `: ${this.stderr.trim().slice(-400)}` : ''}`),
+          new Error(`agy acp exited (${signal ?? code})`),
           { exitCode: code, signal, stderrTail: this.stderr },
         )
         rejectAll(err)
         resolve({ code, signal })
       })
-    })
-
-    this.child.on('error', err => {
-      process.removeListener('exit', this.onExitHook)
-      rejectAll(err)
+      this.child.on('error', err => {
+        rejectAll(err)
+        if (!this.child.pid) {
+          process.removeListener('exit', this.onExitHook)
+          resolve()
+        }
+      })
     })
 
     this.rl = createInterface({ input: this.child.stdout })
@@ -103,19 +108,22 @@ export class AcpClient {
         if (answer?.error) this.send({ jsonrpc: '2.0', id: msg.id, error: answer.error })
         else this.send({ jsonrpc: '2.0', id: msg.id, result: answer?.result ?? answer })
       }
-      this.pendingServerRequests.set(msg.id, { method: msg.method, reply })
+      const cancellation = msg.method === 'elicitation/create' ? new AbortController() : undefined
+      this.pendingServerRequests.set(msg.id, { method: msg.method, reply, cancellation })
 
       if (!this.onRequest) {
         reply({ error: { code: -32601, message: `Method not found: ${msg.method}` } })
         return
       }
-      Promise.resolve(this.onRequest(msg.method, msg.params ?? {}))
+      Promise.resolve(this.onRequest(msg.method, msg.params ?? {}, cancellation?.signal))
         .catch(err => ({ error: { code: -32000, message: err instanceof Error ? err.message : String(err) } }))
         .then(answer => reply(answer))
       return
     }
 
-    if (msg.method !== undefined) {
+    if (msg.method === '$/cancel_request') {
+      this.pendingServerRequests.get(msg.params?.requestId)?.cancellation?.abort()
+    } else if (msg.method !== undefined) {
       this.onNotification?.(msg.method, msg.params ?? {})
     }
   }
@@ -132,6 +140,7 @@ export class AcpClient {
   }
 
   request(method, params, timeoutMs = 30_000) {
+    if (this.fatalError) return Promise.reject(this.fatalError)
     const id = this.nextId++
     return new Promise((resolve, reject) => {
       const timer = timeoutMs
@@ -146,17 +155,20 @@ export class AcpClient {
   }
 
   cancelPendingServerRequests() {
-    for (const { method, reply } of [...this.pendingServerRequests.values()]) {
+    for (const { method, reply, cancellation } of [...this.pendingServerRequests.values()]) {
       if (method === 'session/request_permission') {
         reply({ result: { outcome: { outcome: 'cancelled' } } })
+      } else if (cancellation) {
+        cancellation.abort()
+        reply({ result: { action: 'cancel' } })
       } else {
         reply({ error: { code: -32000, message: 'Cancelled' } })
       }
     }
   }
 
-  async close() {
-    if (this.closed) return
+  close(timeoutMs = 4000) {
+    if (this.closing) return this.closing
     this.closed = true
     try {
       this.child.stdin.end()
@@ -165,25 +177,26 @@ export class AcpClient {
       try {
         this.child.kill('SIGTERM')
       } catch {}
-    }, 500)
+    }, Math.min(500, Math.max(0, timeoutMs - 500)))
     const hardTimer = setTimeout(() => {
       try {
         this.child.kill('SIGKILL')
       } catch {}
-    }, 3500)
+    }, Math.max(0, timeoutMs - 500))
     killTimer.unref()
     hardTimer.unref()
     let raceTimer
-    await Promise.race([
+    this.closing = Promise.race([
       this.exited,
       new Promise(r => {
-        raceTimer = setTimeout(r, 4000)
+        raceTimer = setTimeout(r, Math.max(0, timeoutMs))
         raceTimer.unref()
       }),
-    ])
-    clearTimeout(raceTimer)
-    clearTimeout(killTimer)
-    clearTimeout(hardTimer)
-    process.removeListener('exit', this.onExitHook)
+    ]).finally(() => {
+      clearTimeout(raceTimer)
+      clearTimeout(killTimer)
+      clearTimeout(hardTimer)
+    })
+    return this.closing
   }
 }

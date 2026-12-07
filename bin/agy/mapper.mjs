@@ -1,5 +1,5 @@
 import { buildPatchChanges } from './diff.mjs'
-import { isBridgeSendMessage } from './permission.mjs'
+import { isBridgeSendMessage, permissionContext } from './permission.mjs'
 
 const OUTPUT_LIMIT = 30_000
 const SUMMARY_LIMIT = 200
@@ -88,12 +88,15 @@ export class AcpMapper {
     if (partial.rawOutput !== undefined) prev.rawOutput = partial.rawOutput
     if (Array.isArray(partial.content) && partial.content.length > 0) prev.content = partial.content
     if (Array.isArray(partial.locations) && partial.locations.length > 0) prev.locations = partial.locations
+    if (prev.done) return this.settle(prev)
     this.calls.set(id, prev)
     return prev
   }
 
-  getToolCall(toolCallId) {
-    return this.calls.get(toolCallId)
+  settle(entry) {
+    const retained = { ...permissionContext(entry), done: true }
+    this.calls.set(entry.toolCallId, retained)
+    return retained
   }
 
   markDeclined(toolCallId, fallbackLabel) {
@@ -154,8 +157,8 @@ export class AcpMapper {
         }
         if (terminal && !entry.done) {
           this.flushText(events)
-          entry.done = true
           this.emitTerminalTool(entry, events)
+          this.settle(entry)
         }
         return events
       }
@@ -215,43 +218,34 @@ export class AcpMapper {
     }
   }
 
-  flushInterruptedTools() {
-    const events = []
-    this.flushText(events)
+  finishCommands(events, output) {
     for (const entry of this.calls.values()) {
       if (entry.kind === 'execute' && entry.startEmitted && !entry.done) {
-        entry.done = true
         events.push({
           type: 'command',
           id: entry.toolCallId,
           command: extractCommand(entry),
-          output: '(interrupted by mid-turn steer)',
+          output,
           exitCode: null,
           status: 'failed',
           durationMs: null,
         })
+        this.settle(entry)
       }
     }
+  }
+
+  flushInterruptedTools() {
+    const events = []
+    this.flushText(events)
+    this.finishCommands(events, '(interrupted by mid-turn steer)')
     return events
   }
 
   finish() {
     const events = []
     const warnings = []
-    for (const entry of this.calls.values()) {
-      if (entry.kind === 'execute' && entry.startEmitted && !entry.done) {
-        entry.done = true
-        events.push({
-          type: 'command',
-          id: entry.toolCallId,
-          command: extractCommand(entry),
-          output: '(agy ended before this command finished)',
-          exitCode: null,
-          status: 'failed',
-          durationMs: null,
-        })
-      }
-    }
+    this.finishCommands(events, '(agy ended before this command finished)')
     if (this.declinedRecords.length > 0) {
       const msg = `Declined ${this.declinedRecords.length} permission request(s) under policy ${this.permission}: ${this.declinedRecords.join(', ')}`
       events.push({ type: 'note', text: msg })

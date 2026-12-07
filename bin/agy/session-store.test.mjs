@@ -30,7 +30,7 @@ describe('session-store', () => {
       const script = `
         import { claimName } from ${JSON.stringify(storeModuleUrl)};
         const [cwd, storePath, sid] = process.argv.slice(1);
-        const name = await claimName(cwd, 'claude-subagent-fix', sid, 'gemini-4-neon', storePath);
+        const name = await claimName(cwd, 'claude-subagent-fix', sid, { model: 'gemini-4-neon' }, storePath);
         process.stdout.write(name);
       `
       const names = await Promise.all(
@@ -73,7 +73,7 @@ describe('session-store', () => {
       fs.mkdirSync(lockDir, { recursive: true })
       const past = new Date(Date.now() - 35_000)
       fs.utimesSync(lockDir, past, past)
-      const name = await claimName(dir, 'claude-subagent-stale', 'sid-stale', 'm1', storePath)
+      const name = await claimName(dir, 'claude-subagent-stale', 'sid-stale', { model: 'm1' }, storePath)
       assert.equal(name, 'claude-subagent-stale')
       assert.equal(fs.existsSync(lockDir), false)
     } finally {
@@ -90,7 +90,7 @@ describe('session-store', () => {
     try {
       fs.mkdirSync(lockDir, { recursive: true })
       await assert.rejects(
-        () => claimName(dir, 'claude-subagent-wait', 'sid-wait', null, storePath, { staleMs: 30_000, maxWaitMs: 250 }),
+        () => claimName(dir, 'claude-subagent-wait', 'sid-wait', {}, storePath, { staleMs: 30_000, maxWaitMs: 250 }),
         /Timed out waiting for agy session store lock/,
       )
     } finally {
@@ -103,7 +103,7 @@ describe('session-store', () => {
     const storePath = path.join(dir, 'agy-sessions.json')
     try {
       fs.writeFileSync(storePath, '{not valid json!!!', 'utf8')
-      const name = await claimName(dir, 'claude-subagent-recover', 'sid-1', 'm1', storePath)
+      const name = await claimName(dir, 'claude-subagent-recover', 'sid-1', { model: 'm1' }, storePath)
       assert.equal(name, 'claude-subagent-recover')
       const files = fs.readdirSync(dir)
       assert.equal(files.some(f => f.startsWith('agy-sessions.json.corrupt-')), true)
@@ -123,7 +123,7 @@ describe('session-store', () => {
     try {
       assert.equal(normalizeCwd('/tmp'), fs.realpathSync('/tmp'))
       assert.equal(normalizeCwd(linkTarget), normalizeCwd(realTarget))
-      await claimName(linkTarget, 'claude-subagent-sym', 'sid-sym', 'm1', storePath)
+      await claimName(linkTarget, 'claude-subagent-sym', 'sid-sym', { model: 'm1' }, storePath)
       assert.equal(find(realTarget, 'claude-subagent-sym', storePath)?.sessionId, 'sid-sym')
       assert.equal(list(realTarget, 'claude-subagent-', 50, storePath).length, 1)
     } finally {
@@ -144,7 +144,7 @@ describe('session-store', () => {
         updatedAt: i,
       }))
       fs.writeFileSync(storePath, JSON.stringify({ version: 1, sessions }))
-      await claimName(dir, 'claude-subagent-newest', 'sid-newest', 'm2', storePath)
+      await claimName(dir, 'claude-subagent-newest', 'sid-newest', { model: 'm2' }, storePath)
       const saved = JSON.parse(fs.readFileSync(storePath, 'utf8'))
       assert.equal(saved.sessions.length, MAX_SESSIONS)
       assert.equal(saved.sessions[0].sessionId, 'sid-newest')

@@ -26,7 +26,14 @@ export type CommandEvent = {
 export type PatchEvent = {
   type: 'patch'
   status: string
-  changes: readonly { path: string; kind: string; movePath: string | null; diff: string }[]
+  changes: readonly {
+    path: string
+    kind: string
+    movePath: string | null
+    diff: string
+    /** Which side keeps its final newline when an update changes it. */
+    trailingNewline?: 'old' | 'new'
+  }[]
 }
 
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
@@ -88,7 +95,11 @@ export function mirrorPatch(event: PatchEvent, label: string): MirroredCall[] {
     }
     const hunks = parseHunks(change.diff)
     const calls = hunks.map((hunk): MirroredCall => {
-      const input = { file_path: change.path, old_string: side(hunk, '-'), new_string: side(hunk, '+') }
+      const input = {
+        file_path: change.path,
+        old_string: side(hunk, '-') + (change.trailingNewline === 'old' ? '\n' : ''),
+        new_string: side(hunk, '+') + (change.trailingNewline === 'new' ? '\n' : ''),
+      }
       const result = {
         filePath: change.path,
         oldString: input.old_string,

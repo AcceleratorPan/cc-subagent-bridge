@@ -10,14 +10,18 @@ export function isSessionNotFoundError(err) {
 
 export function classifyError(err, stderrTail = '') {
   const code = err?.rpcError?.code ?? err?.code
+  const status = err?.rpcError?.data?.status ?? err?.status
   const rawMsg = String(err?.rpcError?.message ?? err?.message ?? err ?? 'unknown error')
-  const combined = `${rawMsg}\n${stderrTail}`
+  const capturedTail = err?.stderrTail?.trim() ?? ''
+  const tail = String(stderrTail ?? '').trim() || capturedTail
+  const combined = `${rawMsg}\n${tail}${tail.includes(capturedTail) ? '' : `\n${capturedTail}`}`
+  const haltDetail = err?.exitCode !== undefined && tail ? `${rawMsg}: ${tail.slice(-400)}` : rawMsg
 
-  if (QUOTA_RE.test(combined)) {
+  if (code === 429 || status === 429 || status === 'RESOURCE_EXHAUSTED' || QUOTA_RE.test(combined)) {
     return {
       kind: 'quota',
       halt: true,
-      message: `agy quota or rate limit reached (${rawMsg}). Run \`agy usage\` to check your quota, and do not retry.`,
+      message: `agy quota or rate limit reached (${haltDetail}). Run \`agy usage\` to check your quota, and do not retry.`,
     }
   }
 
@@ -25,11 +29,10 @@ export function classifyError(err, stderrTail = '') {
     return {
       kind: 'auth',
       halt: true,
-      message: `agy is not signed in (${rawMsg}). Run \`agy\` in a terminal to sign in, and do not retry.`,
+      message: `agy is not signed in (${haltDetail}). Run \`agy\` in a terminal to sign in, and do not retry.`,
     }
   }
 
-  const tail = String(stderrTail ?? '').trim()
   return {
     kind: 'other',
     halt: false,

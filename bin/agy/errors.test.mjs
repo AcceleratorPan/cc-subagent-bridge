@@ -6,6 +6,8 @@ describe('classifyError', () => {
   it('classifies quota and 429 rate-limit errors with halt=true', () => {
     for (const err of [
       { code: 429, message: 'Too Many Requests' },
+      { rpcError: { code: 429, message: 'Too busy' } },
+      { rpcError: { code: -32000, message: 'Too busy', data: { status: 'RESOURCE_EXHAUSTED' } } },
       new Error('HTTP 429 RESOURCE_EXHAUSTED'),
       new Error('You have exceeded your quota'),
       new Error('Rate limit hit'),
@@ -37,6 +39,19 @@ describe('classifyError', () => {
     assert.equal(c.halt, false)
     assert.match(c.message, /network reset/)
     assert.match(c.message, /connection dropped/)
+  })
+
+  it('uses the full captured stderr for auth and quota even if the latest tail differs', () => {
+    for (const [signal, kind] of [['UNAUTHENTICATED', 'auth'], ['HTTP 429', 'quota']]) {
+      const error = Object.assign(new Error('agy acp exited (1)'), {
+        exitCode: 1,
+        stderrTail: signal + ' background'.repeat(100),
+      })
+      const result = classifyError(error, 'latest diagnostic')
+      assert.equal(result.kind, kind)
+      assert.equal(result.halt, true)
+      assert.match(result.message, /latest diagnostic/)
+    }
   })
 })
 

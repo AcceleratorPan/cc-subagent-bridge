@@ -10,13 +10,8 @@ describe('buildAgyArgs', () => {
     for (const sandbox of SANDBOXES) {
       for (const permission of PERMISSIONS) {
         const argv = buildAgyArgs({ sandbox, permission })
-        assert.equal(argv[0], 'acp')
-        assert.equal(argv[1], '--stdio')
-        assert.equal(argv.includes('--sandbox'), sandbox !== 'danger-full-access')
-        assert.equal(
-          argv.includes('--dangerously-skip-permissions'),
-          sandbox === 'danger-full-access' && permission === 'never-prompt',
-        )
+        const unrestricted = sandbox === 'danger-full-access' && permission === 'never-prompt'
+        assert.deepEqual(argv, ['acp', '--stdio', unrestricted ? '--dangerously-skip-permissions' : '--sandbox'])
         for (const flag of AGENT_FLAGS) {
           assert.equal(argv.some(a => a === flag || a.startsWith(`${flag}=`)), false)
         }

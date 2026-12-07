@@ -13,21 +13,39 @@ type UsagePayload = {
   cacheWriteInputTokens?: number
 }
 
-// What a bridged agent carries between its steps and turns.
-type AgentState = {
-  backend: BackendAdapter
+type OutboundCall = { callId: string } | { questionId: string }
+type SteerResult = 'steered' | 'pending' | 'stopped'
+type StoredState = {
+  backend?: string
   threadId?: string
   sessionName?: string
   report?: string
+  previousSettings?: unknown
+}
+
+// What a bridged agent carries between its steps and turns.
+type AgentState = {
+  backend: BackendAdapter
+  description?: string
+  cwd?: string
+  turnId?: string
+  handback?: boolean
+  threadId?: string
+  sessionName?: string
+  previousSettings?: unknown
+  report?: string
+  stored?: StoredState | null
   /** From the agent's start to its report: Claude's messages are the backend's to take. */
   live: boolean
   /** Messages taken while no backend turn could take them yet. */
   pending: string[]
+  steering?: Promise<SteerResult>
   runner?: Runner
+  stopping?: Promise<void>
   /** The report of this run's earlier turns, when late messages ran more. */
   carried?: string
-  /** Outbound calls made for the backend: tool_use_id -> helper callId. */
-  calls: Map<string, string>
+  /** Outbound calls made for the backend, keyed by tool_use_id. */
+  calls: Map<string, OutboundCall>
   /** Commands the backend is running, shown as Bash calls that wait for their end: item id -> tool_use_id. */
   started: Map<string, string>
   usage?: TurnUsage
@@ -39,12 +57,11 @@ type BridgeState = {
   byId: Map<string, BackendAdapter>
   states: Map<string, AgentState>
   spawns: Map<string, SpawnFacts>
-  spawnWaiters: Map<string, () => void>
-  agentEfforts: Map<string, string | undefined>
+  spawnWaiters: Map<string, { ready: Promise<void>; resolve: () => void }>
+  agentEfforts: Map<string, string>
   otherAgents: Set<string>
-  busyNames: Map<string, string>
-  mirrored: Map<string, MirroredCall['answer']>
-  liveCalls: Map<string, { agentId: string; item: string }>
+  busySessions: Map<string, string>
+  mirrored: Map<string, { agentId: string } & ({ answer: MirroredCall['answer'] } | { item: string })>
 }
 
 function createBridgeState(options: Record<string, unknown>, adapters: readonly BackendAdapter[]): BridgeState {
@@ -57,9 +74,8 @@ function createBridgeState(options: Record<string, unknown>, adapters: readonly 
     spawnWaiters: new Map(),
     agentEfforts: new Map(),
     otherAgents: new Set(),
-    busyNames: new Map(),
+    busySessions: new Map(),
     mirrored: new Map(),
-    liveCalls: new Map(),
   }
 }
 
@@ -88,8 +104,15 @@ function stateOf(ctx: BridgeState, agentId: string, backend: BackendAdapter): Ag
 // heard the agent's id: give that hook a moment.
 async function awaitSpawn($: $, ctx: BridgeState, agentId: string) {
   if (ctx.spawns.has(agentId)) return
-  await Promise.race([new Promise<void>(r => ctx.spawnWaiters.set(agentId, r)), $.clock.sleep(3000)])
-  ctx.spawnWaiters.delete(agentId)
+  let waiter = ctx.spawnWaiters.get(agentId)
+  if (!waiter) {
+    let resolve!: () => void
+    const spawned = new Promise<void>(done => { resolve = done })
+    const ready = Promise.race([spawned, $.clock.sleep(3000)]).finally(() => ctx.spawnWaiters.delete(agentId))
+    waiter = { ready, resolve }
+    ctx.spawnWaiters.set(agentId, waiter)
+  }
+  await waiter.ready
 }
 
 async function resolveAgent($: $, ctx: BridgeState, agentId: string): Promise<{ adapter: BackendAdapter; description: string } | undefined> {
@@ -99,10 +122,15 @@ async function resolveAgent($: $, ctx: BridgeState, agentId: string): Promise<{ 
     const adapter = ctx.byId.get(spawned.backend)
     return adapter && { adapter, description: spawned.description }
   }
+  const state = ctx.states.get(agentId)
+  if (state?.description !== undefined) return { adapter: state.backend, description: state.description }
   const info = (await $.agent.list()).find(a => a.id === agentId)
   if (info) {
     const adapter = adapterForType($, ctx, info.type)
-    if (adapter) return { adapter, description: info.description }
+    if (adapter) {
+      stateOf(ctx, agentId, adapter).description = info.description
+      return { adapter, description: info.description }
+    }
     ctx.otherAgents.add(agentId)
     return undefined
   }
@@ -113,26 +141,34 @@ async function resolveAgent($: $, ctx: BridgeState, agentId: string): Promise<{ 
   return adapter && { adapter, description: spawned.description }
 }
 
-async function spawnFacts($: $, ctx: BridgeState, adapter: BackendAdapter, agentId: string, description: string): Promise<SpawnFacts> {
-  await awaitSpawn($, ctx, agentId)
-  return ctx.spawns.get(agentId) ?? { backend: adapter.id, description }
-}
-
 async function loadState($: $, ctx: BridgeState, agentId: string, adapter: BackendAdapter, rows: readonly Row[]): Promise<AgentState> {
   const state = stateOf(ctx, agentId, adapter)
-  if (state.threadId === undefined && state.report === undefined) {
-    const stored = (await $.store.get(`agent:${agentId}`)) as (Partial<AgentState> & { backend?: string }) | undefined
+  if (state.stored === undefined) {
+    const stored = (await $.store.get(`agent:${agentId}`)) as StoredState | undefined
     const matchesBackend = stored && (stored.backend === undefined ? adapter === ctx.adapters[0] : stored.backend === adapter.id)
-    state.report = (matchesBackend ? stored?.report : undefined) ?? lastReport(rows, adapter.reportTag)
+    state.stored = matchesBackend ? stored : null
+    state.report = lastReport(rows, adapter.reportTag) ?? (matchesBackend ? stored?.report : undefined)
     state.sessionName = matchesBackend ? stored?.sessionName : undefined
     state.threadId = (matchesBackend ? stored?.threadId : undefined) ?? adapter.threadIdFromReport(state.report)
+    state.previousSettings ??= matchesBackend ? stored?.previousSettings : undefined
   }
   return state
 }
 
-async function saveState($: $, agentId: string, state: AgentState) {
-  const { threadId, sessionName: name, report } = state
-  await $.store.set(`agent:${agentId}`, { threadId, sessionName: name, report, backend: state.backend.id })
+async function saveState($: $, agentId: string, state: AgentState, report = state.stored?.report) {
+  const { threadId, sessionName, previousSettings } = state
+  const stored = state.stored
+  const sameMetadata = stored?.backend === state.backend.id && stored.threadId === threadId && stored.sessionName === sessionName &&
+    JSON.stringify(stored.previousSettings) === JSON.stringify(previousSettings)
+  if (sameMetadata && stored.report === report) return
+  const updated = { threadId, sessionName, report, previousSettings, backend: state.backend.id }
+  try {
+    await $.store.set(`agent:${agentId}`, updated)
+    state.stored = updated
+  } catch (err) {
+    if (!sameMetadata) throw err
+    await notice($, agentId, `Could not save the ${state.backend.label} report for recovery.`)
+  }
 }
 
 async function notice($: $, agentId: string, text: string) {
@@ -142,14 +178,63 @@ async function notice($: $, agentId: string, text: string) {
 }
 
 /** Hands Claude's message to the running backend turn, or keeps it for the next. */
-async function steer($: $, state: AgentState, text: string): Promise<'steered' | 'pending'> {
-  const runner = state.runner
-  if (runner?.ready && !runner.ended) {
-    const status = await post($, runner.socket, '/steer', { text })
-    if (status === 200 || status === 202) return 'steered'
+function steer($: $, state: AgentState, text: string): Promise<SteerResult> {
+  const queue = state.pending
+  const send = async (): Promise<SteerResult> => {
+    if (state.pending !== queue) return 'stopped'
+    const runner = state.runner
+    if (runner?.ready && !runner.ended && !runner.deferSteers) {
+      const { status, text: body } = await post($, runner.socket, '/steer', { text })
+      if (state.pending !== queue) return 'stopped'
+      if (status === 200 || status === 202) return 'steered'
+      if (status === 409 && jsonField(body, 'deferToNextTurn') === true) runner.deferSteers = true
+    }
+    queue.push(text)
+    return 'pending'
   }
-  state.pending.push(text)
-  return 'pending'
+  return state.steering = state.steering ? state.steering.then(send) : send()
+}
+
+function jsonField(text: string, key: string): unknown {
+  try {
+    return JSON.parse(text)?.[key]
+  } catch {
+    return undefined
+  }
+}
+
+async function answerQuestion($: $, runner: Runner | undefined, text: string) {
+  if (!runner?.ready || runner.ended) return { isDelivered: false, reason: 'That subagent no longer has an active question.' } as const
+  const match = /^@bridge-answer[ \t]+(\S+)[ \t]*\r?\n([\s\S]+)$/.exec(text)
+  let answer: unknown
+  try {
+    if (match) answer = JSON.parse(match[2]!)
+  } catch {
+    // Report the expected reply format below.
+  }
+  if (!match || (answer !== null && (typeof answer !== 'object' || Array.isArray(answer)))) {
+    return { isDelivered: false, reason: 'Use @bridge-answer <questionId> on the first line, then a JSON object or null.' } as const
+  }
+  const { status, text: body } = await post($, runner.socket, '/question-answer', { questionId: match[1], answer })
+  if (status === 200) return { isDelivered: true } as const
+  const detail = status === 422 ? jsonField(body, 'reason') : undefined
+  if (typeof detail === 'string' && detail.trim()) return { isDelivered: false, reason: detail.trim().slice(0, 500) } as const
+  const reason = status === 400 || status === 422
+    ? 'The answer did not match the requested fields. Check the question and resend it.'
+    : status === 404
+      ? 'That question is no longer pending for this subagent.'
+      : 'The subagent could not receive the answer. Check whether it is still running.'
+  return { isDelivered: false, reason } as const
+}
+
+const nameKey = (adapter: BackendAdapter, cwd: string | undefined, name: string) => JSON.stringify([adapter.id, 'name', cwd, name])
+const threadKey = (adapter: BackendAdapter, id: string) => JSON.stringify([adapter.id, 'id', id])
+
+function claimThread(ctx: BridgeState, adapter: BackendAdapter, threadId: string, agentId: string): string | undefined {
+  const key = threadKey(adapter, threadId)
+  const holder = ctx.busySessions.get(key)
+  if (holder && holder !== agentId) return holder
+  ctx.busySessions.set(key, agentId)
 }
 
 /** Starts the helper for one turn of the agent. */
@@ -161,24 +246,35 @@ async function startRun(
   description: string,
   input: string,
   state: AgentState,
+  signal: AbortSignal,
 ) {
-  const facts = await spawnFacts($, ctx, adapter, agentId, description)
-  const intent = adapter.parseIntent(input)
-  const continuing = Boolean(state.threadId) && !intent.fresh
-  // Two agents of this session never drive one backend session at once: claim
-  // the name before the next await.
-  const claim = continuing ? state.sessionName : intent.requestedName && !intent.fresh ? intent.requestedName : undefined
-  const key = claim ? `${adapter.id}:${claim}` : undefined
-  const holder = key ? ctx.busyNames.get(key) : undefined
-  let forceFresh = false
-  if (key && holder !== undefined && holder !== agentId && !continuing) {
-    forceFresh = true
-    await notice($, agentId, `${adapter.label} session ${claim} is busy with agent ${holder}: starting a new one`)
-  } else if (key) {
-    ctx.busyNames.set(key, agentId)
-  }
+  const queue = state.pending
+  await state.stopping
+  await awaitSpawn($, ctx, agentId)
+  const facts = ctx.spawns.get(agentId) ?? { backend: adapter.id, description }
   const cwd = facts.cwd ?? (await $.session.cwd())
-  const socket = await controlSocket($, agentId)
+  const socket = await controlSocket($)
+  if (signal.aborted || state.pending !== queue) throw new Error('aborted')
+
+  const intent = adapter.parseIntent(input)
+  const threadId = intent.fresh ? undefined : state.threadId
+  const continuing = Boolean(threadId)
+  if (threadId) {
+    const holder = claimThread(ctx, adapter, threadId, agentId)
+    if (holder) throw new Error(`${adapter.label} session ${state.sessionName ?? threadId} is busy with agent ${holder}`)
+  }
+
+  const name = continuing ? state.sessionName : !intent.fresh ? intent.requestedName : undefined
+  const key = name ? nameKey(adapter, cwd, name) : undefined
+  const holder = key ? ctx.busySessions.get(key) : undefined
+  const forceFresh = !continuing && holder !== undefined && holder !== agentId
+  if (forceFresh) {
+    await notice($, agentId, `${adapter.label} session ${name} is busy with agent ${holder}: starting a new one`)
+    if (signal.aborted || state.pending !== queue) throw new Error('aborted')
+  } else if (key && !holder) {
+    ctx.busySessions.set(key, agentId)
+  }
+
   const request = adapter.buildRunRequest({
     agentId,
     options: ctx.options,
@@ -189,28 +285,47 @@ async function startRun(
     cwd,
     socket,
     continuing,
-    threadId: continuing ? state.threadId : undefined,
+    threadId,
+    previousSettings: intent.fresh ? undefined : state.previousSettings,
     forceFresh,
     agentEffort: continuing ? undefined : facts.effort,
   })
   const stream = $.process.spawn({ argv: helperArgv($, adapter), input: JSON.stringify(request), cwd })
   const runner: Runner = new Runner(stream, socket, () => {
     // Messages that came while the helper started: the turn takes them first.
-    for (const text of state.pending.splice(0)) void steer($, state, text)
+    if (state.runner !== runner) return
+    for (const text of queue.splice(0)) void steer($, state, text)
   })
+  runner.settings = adapter.continuationSettings?.(request)
+  if (continuing || !state.threadId) state.previousSettings = runner.settings
+  state.cwd = cwd
   state.runner = runner
   state.started.clear()
 }
 
-function dropLiveCalls(ctx: BridgeState, agentId: string, state: AgentState) {
-  for (const [id, call] of ctx.liveCalls) if (call.agentId === agentId) ctx.liveCalls.delete(id)
-  state.started.clear()
+function releaseSessions(ctx: BridgeState, agentId: string) {
+  for (const [key, holder] of ctx.busySessions) if (holder === agentId) ctx.busySessions.delete(key)
 }
 
-function releaseName(ctx: BridgeState, agentId: string, state: AgentState) {
-  const ownKey = state.sessionName ? `${state.backend.id}:${state.sessionName}` : undefined
-  if (ownKey && ctx.busyNames.get(ownKey) === agentId) ctx.busyNames.delete(ownKey)
-  for (const [key, holder] of ctx.busyNames) if (holder === agentId) ctx.busyNames.delete(key)
+function stopRun(ctx: BridgeState, agentId: string, state: AgentState) {
+  const runner = state.runner
+  state.runner = undefined
+  state.live = false
+  state.pending = []
+  state.steering = undefined
+  state.carried = undefined
+  state.calls.clear()
+  state.usage = undefined
+  for (const [id, call] of ctx.mirrored) if (call.agentId === agentId) ctx.mirrored.delete(id)
+  state.started.clear()
+  if (runner) {
+    state.stopping = runner.stop().then(() => {
+      releaseSessions(ctx, agentId)
+      state.stopping = undefined
+    })
+  } else if (!state.stopping) {
+    releaseSessions(ctx, agentId)
+  }
 }
 
 function addUsage(state: AgentState, last: UsagePayload) {
@@ -260,14 +375,20 @@ async function* streamRun(
   }
 
   for (;;) {
-    const runner = state.runner!
+    const runner = state.runner
+    if (!runner || signal.aborted) throw new Error('aborted')
     const events = await runner.take(signal)
     let final: FinalInfo | undefined
     let failure: string | undefined
     for (let i = 0; i < events.length; i++) {
+      if (state.runner !== runner || signal.aborted) throw new Error('aborted')
       const event = events[i]!
       // Text after a tool call waits for the next step, as a model's would.
       if ((event.type === 'message' || event.type === 'note') && toolUses.length > 0) {
+        runner.putBack(events.slice(i))
+        break
+      }
+      if (started && (event.type === 'question' || event.type === 'call')) {
         runner.putBack(events.slice(i))
         break
       }
@@ -276,12 +397,25 @@ async function* streamRun(
         break
       }
       switch (event.type) {
+        case 'session-claim': {
+          const threadId = String(event.threadId)
+          const granted = !claimThread(ctx, adapter, threadId, agentId)
+          const { status } = await post($, runner.socket, '/session-claim', { threadId, granted })
+          if (status !== 200) throw new Error(`could not confirm ${adapter.label} session ownership`)
+          break
+        }
         case 'thread': {
           const thread = event as unknown as ThreadInfo
+          const holder = claimThread(ctx, adapter, thread.threadId, agentId)
+          if (holder) throw new Error(`${adapter.label} session ${thread.name ?? thread.threadId} is busy with agent ${holder}`)
           runner.thread = thread
+          state.sessionName = thread.name ?? (state.threadId === thread.threadId ? state.sessionName : undefined)
           state.threadId = thread.threadId
-          state.sessionName = thread.name ?? state.sessionName
-          if (state.sessionName) ctx.busyNames.set(`${adapter.id}:${state.sessionName}`, agentId)
+          state.previousSettings = runner.settings
+          if (state.sessionName) {
+            const key = nameKey(adapter, state.cwd, state.sessionName)
+            if (!ctx.busySessions.has(key)) ctx.busySessions.set(key, agentId)
+          }
           await saveState($, agentId, state)
           await notice($, agentId, adapter.threadNotice(thread, state.sessionName))
           break
@@ -299,7 +433,7 @@ async function* streamRun(
           const id = yield* yieldTool('Bash', commandInput(String(event.command)))
           const item = String(event.id)
           state.started.set(item, id)
-          ctx.liveCalls.set(id, { agentId, item })
+          ctx.mirrored.set(id, { agentId, item })
           started = true
           break
         }
@@ -308,21 +442,32 @@ async function* streamRun(
           const item = String(event.id)
           const startedId = state.started.get(item)
           if (startedId) {
-            ctx.mirrored.set(startedId, call.answer)
+            ctx.mirrored.set(startedId, { agentId, answer: call.answer })
             state.started.delete(item)
-            ctx.liveCalls.delete(startedId)
             break
           }
           const id = yield* yieldTool(call.name, call.input)
-          ctx.mirrored.set(id, call.answer)
+          ctx.mirrored.set(id, { agentId, answer: call.answer })
           break
         }
         case 'patch':
           for (const call of mirrorPatch(event as unknown as PatchEvent, adapter.label)) {
             const id = yield* yieldTool(call.name, call.input)
-            ctx.mirrored.set(id, call.answer)
+            ctx.mirrored.set(id, { agentId, answer: call.answer })
           }
           break
+        case 'question': {
+          const questionId = String(event.questionId)
+          const question = String(event.text)
+          const message =
+            `${question}\n\nIf the task context answers this question, reply directly. Ask the user only for decisions or information you cannot determine.\n` +
+            `Reply to subagent ${agentId} with SendMessage. Start the message with @bridge-answer ${questionId} on its own line, ` +
+            'followed by the JSON answer object described above, or null to decline.'
+          const summary = String(event.summary || question.split('\n')[0]!.slice(0, 80))
+          const id = yield* yieldTool('SendMessage', { to: 'main', message, summary })
+          state.calls.set(id, { questionId })
+          break
+        }
         case 'call': {
           const args = (event.arguments ?? {}) as Record<string, unknown>
           const tool = adapter.outboundTools[String(event.tool)]
@@ -336,7 +481,7 @@ async function* streamRun(
               ? { to: String(args.to || 'main'), message, summary: String(args.summary || message.split('\n')[0]!.slice(0, 80)) }
               : {}
           const id = yield* yieldTool(tool, input)
-          state.calls.set(id, String(event.callId))
+          state.calls.set(id, { callId: String(event.callId) })
           break
         }
         case 'steered':
@@ -358,6 +503,7 @@ async function* streamRun(
       }
     }
 
+    if (state.runner !== runner || signal.aborted) throw new Error('aborted')
     const ended = final !== undefined || failure !== undefined || (runner.ended && events.length === 0)
     if (toolUses.length > 0) {
       // The report waits until the engine has run these calls.
@@ -368,8 +514,16 @@ async function* streamRun(
     }
     if (!ended) continue
 
+    // Resolve instructions already sent to the helper before deciding whether
+    // this report needs a follow-up. Later instructions go straight to its queue.
+    if (final && !final.halt && state.steering) {
+      runner.deferSteers = true
+      await state.steering
+      if (state.runner !== runner || signal.aborted) throw new Error('aborted')
+    }
     runner.stop()
     state.runner = undefined
+    state.calls.clear()
     const thread = runner.thread
     let report = final
       ? adapter.formatReport(final, thread)
@@ -377,24 +531,26 @@ async function* streamRun(
         (runner.stderr.trim() ? `\n\n${runner.stderr.trim()}` : '')
     if (state.carried) report = `${state.carried}\n\n---\n\n${report}`
 
-    if (final?.halt && state.pending.length > 0) {
-      const dropped = state.pending.splice(0).length
-      report += `\n\n(${dropped} queued message(s) from Claude were not run because ${adapter.label} stopped.)`
+    if (final?.halt) {
+      const dropped = state.pending.length
+      state.pending = []
+      state.steering = undefined
+      if (dropped > 0) report += `\n\n(${dropped} queued message(s) from Claude were not run because ${adapter.label} stopped.)`
     }
 
     // Messages that came as the turn ended run one more turn, in this same step.
     if (final && !final.halt && state.pending.length > 0 && state.threadId) {
       state.carried = report
       const input = state.pending.splice(0).join('\n\n')
-      await startRun($, ctx, adapter, agentId, '', input, state)
+      await startRun($, ctx, adapter, agentId, '', input, state, signal)
       continue
     }
 
     state.carried = undefined
     state.report = report
     state.live = false
-    releaseName(ctx, agentId, state)
-    await saveState($, agentId, state)
+    releaseSessions(ctx, agentId)
+    await saveState($, agentId, state, report)
     const usage = takeUsage(state)
     if (viaHandback) {
       const input = { message: report }
@@ -410,18 +566,18 @@ async function* streamRun(
 
 /** Backend's outcome for a mirrored call. Nothing else runs these tools in a bridged agent's loop. */
 async function answerMirrored($: $, ctx: BridgeState, e: { tool_use_id: string; agentId?: string }, signal: AbortSignal, run: () => Promise<unknown>) {
-  const answer = ctx.mirrored.get(e.tool_use_id)
-  if (answer) {
+  const call = ctx.mirrored.get(e.tool_use_id)
+  if (call) {
     ctx.mirrored.delete(e.tool_use_id)
-    return answer
-  }
-  const live = ctx.liveCalls.get(e.tool_use_id)
-  if (live) {
-    ctx.liveCalls.delete(e.tool_use_id)
-    const state = ctx.states.get(live.agentId)
-    state?.started.delete(live.item)
+    if ('answer' in call) return call.answer
+    const state = ctx.states.get(call.agentId)
+    state?.started.delete(call.item)
     try {
-      const found = await state?.runner?.takeMatching(event => event.type === 'command' && event.id === live.item, signal)
+      const found = await state?.runner?.takeCommand(call.item, signal)
+      if (found === 'waiting-for-message') {
+        // Leave the question for the next native step. Its answer may be needed before Bash can finish.
+        return { result: { stdout: 'The backend command is still running. Its result will follow.', stderr: '', interrupted: false } }
+      }
       return found
         ? mirrorCommand(found as unknown as CommandEvent, state!.backend.label).answer
         : { deny: `${state?.backend.label ?? 'bridge'} stopped before this command finished` }
@@ -430,6 +586,8 @@ async function answerMirrored($: $, ctx: BridgeState, e: { tool_use_id: string; 
       throw err
     }
   }
+  const adapter = adapterByCallId(ctx, e.tool_use_id)
+  if (adapter) return { deny: `${$.plugin.name} lost the result of this ${adapter.label} call` }
   if (e.agentId) {
     const agent = await resolveAgent($, ctx, e.agentId)
     if (agent) return { deny: `${$.plugin.name}: a ${agent.adapter.label} agent runs no Claude tool of its own.` }
@@ -439,13 +597,19 @@ async function answerMirrored($: $, ctx: BridgeState, e: { tool_use_id: string; 
 
 /** Gives the backend what the outbound tool calls made for it answered last step. */
 async function answerCalls($: $, state: AgentState, rows: readonly Row[]) {
-  if (state.calls.size === 0 || !state.runner) return
-  for (const row of rows.slice(-4)) {
+  const runner = state.runner
+  if (state.calls.size === 0 || !runner) return
+  for (const row of rows) {
     for (const use of row.toolUses) {
       const call = state.calls.get(use.tool_use_id)
       if (call === undefined || use.text === undefined) continue
       state.calls.delete(use.tool_use_id)
-      await post($, state.runner.socket, '/tool-result', { callId: call, text: use.text, isError: use.isError === true })
+      if ('questionId' in call) {
+        if (use.isError) await post($, runner.socket, '/question-answer', { questionId: call.questionId, answer: null })
+      } else {
+        await post($, runner.socket, '/tool-result', { callId: call.callId, text: use.text, isError: use.isError === true })
+      }
+      if (state.runner !== runner || state.calls.size === 0) return
     }
   }
 }
@@ -479,7 +643,8 @@ export const registerBridge = (
   // The Agent call's own `effort` ("lower" and "higher" included), which the
   // subagent's loop only knows resolved for a Claude model.
   on('tool.call', { tool: 'Agent' }, ($, e, next) => {
-    ctx.agentEfforts.set(e.tool_use_id, (e as { effort?: string }).effort)
+    const { effort } = e as { effort?: string }
+    if (effort !== undefined) ctx.agentEfforts.set(e.tool_use_id, effort)
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -503,6 +668,8 @@ export const registerBridge = (
 
   on('agent.spawn', async ($, e, next) => {
     const adapter = adapterForType($, ctx, e.subagentType)
+    const effort = ctx.agentEfforts.get(e.tool_use_id)
+    ctx.agentEfforts.delete(e.tool_use_id)
     if (!adapter) return next(e)
     const result = await next(e)
     const agentId = result.agentId
@@ -513,11 +680,10 @@ export const registerBridge = (
         description: e.description || known?.description || '',
         permissionMode: e.permissionMode ?? known?.permissionMode,
         cwd: e.cwd ?? known?.cwd,
-        effort: e.resume ? known?.effort : ctx.agentEfforts.get(e.tool_use_id),
+        effort: e.resume ? known?.effort : effort,
       })
-      ctx.agentEfforts.delete(e.tool_use_id)
       stateOf(ctx, agentId, adapter).live = true
-      ctx.spawnWaiters.get(agentId)?.()
+      ctx.spawnWaiters.get(agentId)?.resolve()
     }
     return result
   }).catch(($, e, next) => next(e))
@@ -525,16 +691,22 @@ export const registerBridge = (
   // SendMessage to a bridged agent from its start to its report goes to the
   // backend: straight into the running turn, or into the next one when none runs yet.
   on('session.send', async ($, e, next) => {
+    if (e.to === 'main') return next(e)
     let agentId = ctx.states.has(e.to) ? e.to : undefined
     if (!agentId) {
       const named = (await $.agent.list()).find(a => (a.name === e.to || a.id === e.to) && adapterForType($, ctx, a.type) !== undefined)
       agentId = named?.id
     }
     const state = agentId ? ctx.states.get(agentId) : undefined
+    const text = e.text.trimStart()
+    if (agentId && /^@bridge-answer(?:\s|$)/.test(text)) return answerQuestion($, state?.runner, text)
     if (!state?.live) return next(e)
-    if ((await steer($, state, e.text)) === 'pending' && !state.live) {
+    const outcome = await steer($, state, e.text)
+    if (outcome === 'stopped') return { isDelivered: false, reason: 'The bridged run stopped before delivery.' }
+    if (outcome === 'pending' && !state.live) {
       // The report went out meanwhile: deliver as to any finished agent.
-      state.pending = state.pending.filter(text => text !== e.text)
+      const index = state.pending.lastIndexOf(e.text)
+      if (index >= 0) state.pending.splice(index, 1)
       return next(e)
     }
     return { isDelivered: true }
@@ -547,19 +719,41 @@ export const registerBridge = (
     const agent = await resolveAgent($, ctx, agentId)
     if (!agent) return yield* next(e)
 
-    let state: AgentState | undefined
+    let state = ctx.states.get(agentId)
+    let queue = state?.pending
     let viaHandback = false
     try {
-      const rows = (await $.session.messages({ agentId })) as readonly Row[]
-      const api = await $.session.messages({ agentId, as: 'api' })
-      const messages = Array.isArray(api) ? (api as readonly ApiMessage[]) : []
-      viaHandback = handbackActive(messages)
+      const known = state
+      const sameTurn = !!known?.runner && known.turnId === e.turnId
+      const readHistory = async (as?: 'api') => {
+        const query = { agentId, as }
+        if (sameTurn && (as === 'api' || !known.calls.size)) {
+          const tail = await $.session.messages({ ...query, last: 4 }).catch(() => undefined)
+          if (Array.isArray(tail) && tail.some(row => row.role === 'assistant')) return tail
+        }
+        const full = await $.session.messages(query)
+        return Array.isArray(full) ? full : []
+      }
+      const [rawRows, api] = await Promise.all([readHistory(), readHistory('api')])
+      const rows = rawRows as readonly Row[]
+      const messages = api as readonly ApiMessage[]
+      viaHandback = (sameTurn && !!known.handback) || handbackActive(messages)
       state = await loadState($, ctx, agentId, agent.adapter, rows)
+      queue ??= state.pending
+      if (next.signal.aborted || state.pending !== queue) throw new Error('aborted')
+      state.turnId = e.turnId
+      state.handback = viaHandback
 
       if (state.runner) {
+        const runner = state.runner
         await answerCalls($, state, rows)
-        const waiting = [...newInstructions(rows, messages), ...(state.runner.ready ? state.pending.splice(0) : [])]
-        for (const text of waiting) await steer($, state, text)
+        if (state.runner !== runner || next.signal.aborted) throw new Error('aborted')
+        const retry = runner.ready && !runner.deferSteers ? state.pending.splice(0) : []
+        const waiting = [...retry, ...newInstructions(rows, messages)]
+        for (const text of waiting) {
+          await steer($, state, text)
+          if (state.runner !== runner || next.signal.aborted) throw new Error('aborted')
+        }
         return yield* streamRun($, ctx, e, next.signal, agentId, state, viaHandback)
       }
 
@@ -567,7 +761,7 @@ export const registerBridge = (
       if (plan.kind === 'run') {
         state.live = true
         const input = [plan.input, ...state.pending.splice(0)].join('\n\n')
-        await startRun($, ctx, agent.adapter, agentId, agent.description, input, state)
+        await startRun($, ctx, agent.adapter, agentId, agent.description, input, state, next.signal)
         return yield* streamRun($, ctx, e, next.signal, agentId, state, viaHandback)
       }
       state.live = false
@@ -583,16 +777,9 @@ export const registerBridge = (
       yield { kind: 'stop', stopReason: 'end_turn', usage: null }
       return { turnId: e.turnId, index: e.index, answer: text, toolUses: [], stopReason: 'end_turn', usage: null }
     } catch (err) {
-      if (state?.runner) {
-        state.runner.stop()
-        state.runner = undefined
-      }
-      if (state) {
-        dropLiveCalls(ctx, agentId, state)
-        state.live = false
-        releaseName(ctx, agentId, state)
-      }
-      if (next.signal.aborted) return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null }
+      const stopped = state && state.pending !== queue
+      if (state && !stopped) stopRun(ctx, agentId, state)
+      if (stopped || next.signal.aborted) return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null }
       const text = `⚠ ${$.plugin.name} failed: ${err instanceof Error ? err.message : String(err)}`
       yield { kind: 'text', index: 0, text }
       yield { kind: 'stop', stopReason: 'end_turn', usage: null }
@@ -603,13 +790,8 @@ export const registerBridge = (
   // An agent stopped between its steps leaves no step to end its backend turn.
   on('turn.complete', async ($, e, next) => {
     const state = e.agentId ? ctx.states.get(e.agentId) : undefined
-    if (state?.runner && e.isAborted) {
-      state.runner.stop()
-      state.runner = undefined
-      dropLiveCalls(ctx, e.agentId!, state)
-      state.live = false
-      releaseName(ctx, e.agentId!, state)
-    }
+    const { turnId } = e as { turnId?: string }
+    if (state?.live && e.isAborted && (turnId === undefined || turnId === state.turnId)) stopRun(ctx, e.agentId!, state)
     return next(e)
   })
 

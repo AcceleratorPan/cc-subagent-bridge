@@ -4,9 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [0.4.0] - 2026-12-06
 
+### Breaking
+
+- **Renamed plugin and marketplace to `cc-subagent-bridge`** (from `cc-codex-bridge`). Subagent types are now `cc-subagent-bridge:codex` and `cc-subagent-bridge:agy`, reports share a unified `[cc-subagent-bridge]` footer tag (legacy `[cc-codex-bridge]` / `[cc-agy-bridge]` footers remain resumable), and AGY's session store lives at `${XDG_STATE_HOME:-~/.local/state}/cc-subagent-bridge/agy-sessions.json`. Reinstall under the new plugin name and re-save `/config` options.
+
 ### Added
 
-- **Google Antigravity (`agy`) subagent backend (`cc-codex-bridge:agy`)**: drives `agy acp --stdio` (ACP JSON-RPC 2.0) alongside Codex, with `@agy` prompt directives (`model`, `name`, `effort`, `sandbox`, `new`), native `Bash` / `Edit` / `Write` mirroring, unified diff conversion, and `/agy` + `/agy order` commands.
+- **Google Antigravity (`agy`) subagent backend (`cc-subagent-bridge:agy`)**: drives `agy acp --stdio` (ACP JSON-RPC 2.0) alongside Codex, with `@agy` prompt directives (`model`, `name`, `effort`, `sandbox`, `new`), native `Bash` / `Edit` / `Write` mirroring, unified diff conversion, and `/agy` + `/agy order` commands.
 - **Conservative upper-bound configuration**: six `agy*` settings (`agyModel`, `agyEffort`, `agySandbox`, `agyApproval`, `agySteer`, `agyPath`) layered with `min` semantics on top of Claude's `permissionMode`.
 - **AGY → Claude `SendMessage`**: local stdio MCP bridge server ([`bin/agy/mcp-bridge-server.mjs`](bin/agy/mcp-bridge-server.mjs)) injected via ACP `mcpServers`, exposing only `send_message` over the helper control socket.
 - **Mid-turn steer modes (`agySteer`)**: defaults to `queue` (follow-up turn after current completion, merged with `---`) with optional `interrupt-and-resend` preemption (`session/cancel` + combined resend).
@@ -14,13 +18,15 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
-- Extracted a shared multi-backend plugin core (`hooks/core/{bridge,runner,mirror,step,order,types}.ts`) and isolated backend adapters under `hooks/backends/{codex,agy}/` with zero changes to `bin/codex-agent.mjs` and zero regressions to Codex.
-- Documented the 5-subagent concurrency guidance for both Codex and AGY backends.
+- Extracted a shared multi-backend plugin core (`hooks/core/{bridge,runner,mirror,step,order,types}.ts`) and isolated backend adapters under `hooks/backends/{codex,agy}/`.
+- Documented the 5-subagent concurrency guidance for both Codex and AGY backends and clarified in the Security / Known limitations sections that AGY `mode='plan'` is only prompt-level guidance when `dangerouslySkipPermissions: true` is enabled in `~/.gemini/antigravity-cli/settings.json`.
 
 ### Fixed
 
 - Preserved AGY session name and selected model across `SendMessage` and `name=` resumptions even when newly spawned `agy acp` processes initialize with global defaults.
-- Omitted redundant default `thought_level` suffixes from `[cc-agy-bridge]` footers and `/thread` notices when using compound AGY model IDs without an explicit effort override.
+- Refreshed AGY `effectiveModel` and baseline `thought_level` whenever `thought_level` is set explicitly or stepped via `effortStep`, fixing stale compound suffixes (such as `gemini-4-carbon-low/high` or `gemini-4-neon-high/low`) while still omitting redundant default suffixes when no effort override is requested.
+- Fixed a startup race in `bin/codex-agent.mjs` where `spawn` `ENOENT`/early-exit errors fired before `server.initialize()` registered a pending waiter, causing `codexPath` failures to hang instead of returning immediately.
+- Added early fatal-error tracking in `bin/agy/acp-client.mjs` (`fatalError` + `stdin.on('error')`) for spawn/early-exit symmetry.
 
 ## [0.3.0] - 2026-10-25
 
@@ -85,10 +91,10 @@ All notable changes to this project are documented here. The format follows [Kee
 - Reports are delivered with or without SubagentHandback.
 - The `/codex` command, plugin settings in `/config`, and a marketplace manifest.
 
-[0.4.0]: https://github.com/jialelin2007/cc-codex-bridge/compare/cc-codex-bridge--v0.3.0...HEAD
-[0.3.0]: https://github.com/jialelin2007/cc-codex-bridge/compare/7521856...cc-codex-bridge--v0.3.0
-[0.2.3]: https://github.com/jialelin2007/cc-codex-bridge/compare/16d8548...7521856
-[0.2.2]: https://github.com/jialelin2007/cc-codex-bridge/compare/52b4d36...16d8548
-[0.2.1]: https://github.com/jialelin2007/cc-codex-bridge/compare/d8e292e...52b4d36
-[0.2.0]: https://github.com/jialelin2007/cc-codex-bridge/compare/1dd4529...d8e292e
-[0.1.0]: https://github.com/jialelin2007/cc-codex-bridge/commits/1dd4529
+[0.4.0]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/812177b...v0.3.0
+[0.2.3]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/6fec4ed...812177b
+[0.2.2]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/e6d8d54...6fec4ed
+[0.2.1]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/f6f603a...e6d8d54
+[0.2.0]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/78d725c...f6f603a
+[0.1.0]: https://github.com/AcceleratorPan/cc-subagent-bridge/commits/78d725c

@@ -13,7 +13,7 @@ function makeCtx(input: string, overrides: Partial<RunContext> = {}): RunContext
     facts: { backend: 'agy', description: 'Fix build', permissionMode: 'default', effort: 'high' },
     description: 'Fix build',
     cwd: '/repo',
-    socket: '/tmp/cc-codex-bridge/agent_1.sock',
+    socket: '/tmp/cc-subagent-bridge/agent_1.sock',
     continuing: false,
     forceFresh: false,
     agentEffort: 'high',
@@ -33,8 +33,9 @@ describe('agyBackend.buildRunRequest', () => {
       reuseName: true,
       roleInstructions: roleInstructions(),
       claudeTools: true,
+      claimSession: true,
       input: 'Repair tests',
-      controlSocket: '/tmp/cc-codex-bridge/agent_1.sock',
+      controlSocket: '/tmp/cc-subagent-bridge/agent_1.sock',
       model: 'gemini-4-carbon',
       effort: 'high',
       sandbox: 'workspace-write',
@@ -79,8 +80,10 @@ describe('agyBackend.formatReport & threadIdFromReport', () => {
     const ok = agyBackend.formatReport({ status: 'completed', text: 'Fixed.', warnings: ['w1'] }, thread)
     expect(ok).toContain('Fixed.')
     expect(ok).toContain('- w1')
-    expect(ok).toContain('[cc-agy-bridge] agy session claude-subagent-fix · sessionId non-uuid-session_42')
+    expect(ok).toContain('[cc-subagent-bridge] agy session claude-subagent-fix · sessionId non-uuid-session_42')
     expect(agyBackend.threadIdFromReport(ok)).toBe('non-uuid-session_42')
+    expect(agyBackend.threadIdFromReport('Done.\n\n[cc-agy-bridge] agy session claude-subagent-fix · sessionId legacy_42')).toBe('legacy_42')
+  expect(agyBackend.threadIdFromReport(`[cc-agy-bridge] agy session claude-subagent-fix · sessionId legacy_42\n\n${ok}`)).toBe('non-uuid-session_42')
 
     const interrupted = agyBackend.formatReport({ status: 'interrupted', text: 'partial' }, thread)
     expect(interrupted).toContain('⚠ The agy turn was interrupted.')

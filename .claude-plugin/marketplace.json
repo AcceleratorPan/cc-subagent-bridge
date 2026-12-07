@@ -1,10 +1,10 @@
 {
-  "name": "cc-codex-bridge",
-  "owner": { "name": "Jiale Lin" },
-  "description": "cc-codex-bridge: OpenAI Codex and Google Antigravity (agy) as native Claude Code subagents.",
+  "name": "cc-subagent-bridge",
+  "owner": { "name": "AcceleratorPan" },
+  "description": "cc-subagent-bridge: OpenAI Codex and Google Antigravity (agy) as native Claude Code subagents.",
   "plugins": [
     {
-      "name": "cc-codex-bridge",
+      "name": "cc-subagent-bridge",
       "source": "./",
       "description": "Use OpenAI Codex and Google Antigravity (agy) as Claude Code subagents through the native Agent, SendMessage, ListAgents and TaskStop tools."
     }

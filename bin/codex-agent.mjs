@@ -1,13 +1,15 @@
 #!/usr/bin/env node
-// Drives `codex app-server` (JSON-RPC over stdio) for the cc-codex-bridge plugin.
+// Drives `codex app-server` (JSON-RPC over stdio) for the cc-subagent-bridge plugin.
 //
 // Reads one JSON request on stdin and writes JSONL events on stdout:
-//   op "run"    -> ready, thread, turn, (message | command | patch | note | call | steered | usage)*, final
+//   op "run"    -> ready, thread, turn, (message | command | patch | note | call | question | steered | usage)*, final
 //   op "list"   -> threads   (claude-subagent-* threads of a cwd)
 //   op "config" -> config    (codex's effective config for a cwd)
+//   op "status" -> config and threads over one app-server connection
 // While a run is in flight, the unix socket named by `controlSocket` takes
 //   POST /steer {text}                     a message from Claude for the running turn
 //   POST /tool-result {callId, text, isError}  the answer to a `call` event
+//   POST /question-answer {questionId, answer}  the answer to a `question` event
 //   POST /interrupt
 
 import { spawn } from 'node:child_process'
@@ -16,35 +18,20 @@ import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { createQuestions } from './bridge-questions.mjs'
+import { SEND_MESSAGE_TOOL } from './bridge-tools.mjs'
 
-const VERSION = '0.3.0'
+const VERSION = '0.4.0'
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 const OUTPUT_LIMIT = 30_000
 const NOTE_LIMIT = 600
+const CANCELLED_QUESTION = Symbol('cancelled question')
 // thread/list only shows interactive sources unless told otherwise.
 const SOURCE_KINDS = ['cli', 'vscode', 'exec', 'appServer', 'unknown']
 
 // The tool codex gets for reaching Claude; the plugin answers it with Claude's
 // own SendMessage, run in the codex agent's loop as a subagent's would be.
-const CLAUDE_TOOLS = [
-  {
-    type: 'function',
-    name: 'send_message',
-    description:
-      'Send a message to Claude, the lead agent that delegated your task (to: "main", the default), or to another agent of the same Claude Code session by its name or id. ' +
-      'Use it to report progress, raise a blocker or ask a question while you keep working; answers arrive as new messages in this conversation. Your final message is still your report.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        to: { type: 'string', description: 'Recipient: "main" for Claude, or another agent\'s name or id.' },
-        message: { type: 'string', description: 'Plain text; make the first line a self-contained sentence.' },
-        summary: { type: 'string', description: 'A 5-10 word label for the message.' },
-      },
-      required: ['message'],
-      additionalProperties: false,
-    },
-  },
-]
+const CLAUDE_TOOLS = [{ type: 'function', ...SEND_MESSAGE_TOOL }]
 
 const emit = event => {
   try {
@@ -57,6 +44,7 @@ const clip = (text, limit = NOTE_LIMIT) => {
 }
 
 async function readStdin() {
+  process.stdin.setEncoding('utf8')
   let text = ''
   for await (const chunk of process.stdin) text += chunk
   return text
@@ -68,20 +56,34 @@ class AppServer {
     this.pending = new Map()
     this.listeners = new Set()
     this.onRequest = onRequest ?? answerServerRequest
+    this.fatalError = null
     this.child = spawn(codexPath, ['app-server'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] })
+    this.child.stdin.on('error', () => {})
     this.stderr = ''
     this.child.stderr.on('data', d => {
       this.stderr = (this.stderr + d).slice(-4000)
     })
-    this.exited = new Promise(resolve => this.child.on('exit', (code, signal) => resolve({ code, signal })))
-    this.child.on('error', err => {
-      for (const { reject } of this.pending.values()) reject(err)
+    const rejectPending = err => {
+      if (!this.fatalError) this.fatalError = err
+      for (const { reject } of this.pending.values()) reject(this.fatalError)
       this.pending.clear()
+    }
+    this.exited = new Promise(resolve => {
+      let settled = false
+      const finish = info => {
+        if (settled) return
+        settled = true
+        resolve(info)
+      }
+      this.child.once('exit', (code, signal) => finish({ code, signal }))
+      this.child.once('error', err => {
+        rejectPending(err)
+        finish({ code: null, signal: null, error: err })
+      })
     })
-    this.exited.then(({ code, signal }) => {
-      const err = new Error(`codex app-server exited (${signal ?? code}): ${clip(this.stderr, 400)}`)
-      for (const { reject } of this.pending.values()) reject(err)
-      this.pending.clear()
+    this.exited.then(({ code, signal, error }) => {
+      const err = error ?? new Error(`codex app-server exited (${signal ?? code}): ${clip(this.stderr, 400)}`)
+      rejectPending(err)
     })
     createInterface({ input: this.child.stdout }).on('line', line => this.onLine(line))
   }
@@ -100,9 +102,11 @@ class AppServer {
       if (msg.error) waiter.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)))
       else waiter.resolve(msg.result)
     } else if (msg.method !== undefined && msg.id !== undefined) {
-      Promise.resolve(this.onRequest(msg.method, msg.params ?? {}))
+      Promise.resolve(this.onRequest(msg.method, msg.params ?? {}, msg.id))
         .catch(err => ({ error: { code: -32000, message: err.message } }))
-        .then(answer => this.respond(msg.id, answer))
+        .then(answer => {
+          if (answer !== undefined) this.respond(msg.id, answer)
+        })
     } else if (msg.method !== undefined) {
       for (const listener of this.listeners) listener(msg.method, msg.params ?? {})
     }
@@ -113,10 +117,16 @@ class AppServer {
   }
 
   request(method, params) {
+    if (this.fatalError) return Promise.reject(this.fatalError)
     const id = this.nextId++
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
-      this.send({ id, method, params })
+      try {
+        this.send({ id, method, params })
+      } catch (err) {
+        this.pending.delete(id)
+        reject(err)
+      }
     })
   }
 
@@ -127,22 +137,24 @@ class AppServer {
 
   async initialize() {
     const result = await this.request('initialize', {
-      clientInfo: { name: 'cc-codex-bridge', title: 'cc-codex-bridge', version: VERSION },
+      clientInfo: { name: 'cc-subagent-bridge', title: 'cc-subagent-bridge', version: VERSION },
       capabilities: { experimentalApi: true },
     })
     this.codexHome = result?.codexHome
     this.send({ method: 'initialized' })
   }
 
-  close() {
-    try {
-      this.child.stdin.end()
-    } catch {}
-    setTimeout(() => this.child.kill('SIGTERM'), 500).unref()
+  async close() {
+    this.child.stdin.end()
+    const term = setTimeout(() => this.child.kill('SIGTERM'), 500).unref()
+    const kill = setTimeout(() => this.child.kill('SIGKILL'), 1000).unref()
+    await this.exited
+    clearTimeout(term)
+    clearTimeout(kill)
   }
 }
 
-// Nobody can answer codex's prompts from a Claude subagent: decline them all.
+// Requests outside the interactive bridge use the app-server's decline responses.
 function answerServerRequest(method) {
   switch (method) {
     case 'item/commandExecution/requestApproval':
@@ -158,8 +170,37 @@ function answerServerRequest(method) {
     case 'mcpServer/elicitation/request':
       return { result: { action: 'decline' } }
     default:
-      return { error: { code: -32601, message: `cc-codex-bridge does not handle ${method}` } }
+      return { error: { code: -32601, message: `cc-subagent-bridge does not handle ${method}` } }
   }
+}
+
+function parseUserInput(questions, input) {
+  if (input === null) return { result: { answers: {} } }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return { reason: 'Use an object keyed by question ID or null to decline' }
+  if (Object.keys(input).length !== questions.length) return { reason: 'Answer each question ID exactly once' }
+  const answers = []
+  for (const question of questions) {
+    const value = Object.hasOwn(input, question.id) ? input[question.id] : undefined
+    if (typeof value !== 'string' || !value.trim()) return { reason: `Provide a non-empty string for ${JSON.stringify(question.id)}` }
+    const options = question.options ?? []
+    const option = options.find(option => option.label === value)
+    if (!option && options.length && !question.isOther) return { reason: `Use an exact option label for ${JSON.stringify(question.id)}` }
+    answers.push([question.id, { answers: [option ? option.label : `user_note: ${value.trim()}`] }])
+  }
+  return { result: { answers: Object.fromEntries(answers) } }
+}
+
+function describeUserInput(questions) {
+  const rows = questions.map(question => {
+    const options = question.options ?? []
+    return [
+      `${question.header} (${JSON.stringify(question.id)})\n${question.question}`,
+      ...options.map(option => `- ${JSON.stringify(option.label)} — ${option.description}`),
+      ...(!options.length || question.isOther ? ['- Free-text answers are accepted.'] : []),
+    ].join('\n')
+  })
+  const example = Object.fromEntries(questions.map(question => [question.id, question.options?.length ? '<option label>' : '<your answer>']))
+  return `${rows.join('\n\n')}\n\nUse a JSON object with one string value per question ID. Replace the sample values below.\n${JSON.stringify(example)}`
 }
 
 // `/usr/bin/zsh -lc 'pytest -q'` -> `pytest -q`
@@ -211,7 +252,7 @@ const truncate = output => (output.length > OUTPUT_LIMIT ? output.slice(0, OUTPU
 // The shell commands a code-mode `exec` script runs, where it spells them out.
 function scriptCommands(script) {
   const commands = []
-  for (const match of String(script).matchAll(/exec_command\(\s*\{[^}]*?\bcmd\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)/g)) {
+  for (const match of String(script).matchAll(/exec_command\(\s*\{[^}]*?(?:"cmd"|'cmd'|\bcmd)\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)/g)) {
     const literal = match[1]
     try {
       commands.push(literal.startsWith('"') ? JSON.parse(literal) : literal.slice(1, -1).replace(/\\(.)/g, '$1'))
@@ -260,24 +301,27 @@ class RolloutTail {
 
   read() {
     let fd
+    let size
     try {
+      size = fs.statSync(this.file).size
+      if (size <= this.offset) return []
       fd = fs.openSync(this.file, 'r')
     } catch {
       return []
     }
     try {
-      const size = fs.fstatSync(fd).size
-      if (size <= this.offset) return []
-      const chunk = Buffer.alloc(size - this.offset)
-      fs.readSync(fd, chunk, 0, chunk.length, this.offset)
-      this.offset = size
-      const bytes = Buffer.concat([this.rest, chunk])
+      const chunk = Buffer.allocUnsafe(size - this.offset)
+      const read = fs.readSync(fd, chunk, 0, chunk.length, this.offset)
+      if (read === 0) return []
+      this.offset += read
+      const contents = chunk.subarray(0, read)
+      const bytes = this.rest.length ? Buffer.concat([this.rest, contents]) : contents
       const end = bytes.lastIndexOf(0x0a)
       if (end < 0) {
-        this.rest = bytes
+        this.rest = Buffer.from(bytes)
         return []
       }
-      this.rest = bytes.subarray(end + 1)
+      this.rest = Buffer.from(bytes.subarray(end + 1))
       return bytes
         .subarray(0, end)
         .toString('utf8')
@@ -307,13 +351,18 @@ function shiftEffort(effort, step) {
 }
 
 async function findThreadByName(server, cwd, name) {
-  const listed = await server.request('thread/list', { cwd, searchTerm: name, limit: 50, sourceKinds: SOURCE_KINDS })
-  return (listed.data ?? []).find(t => t.name === name)
+  let cursor
+  do {
+    const listed = await server.request('thread/list', { cwd, searchTerm: name, limit: 50, sourceKinds: SOURCE_KINDS, cursor })
+    const exact = (listed.data ?? []).find(t => t.name === name)
+    if (exact) return exact
+    cursor = listed.nextCursor
+  } while (cursor)
 }
 
 // Helpers started side by side would pick the same free name: one at a time.
 async function withNameLock(task) {
-  const lock = path.join(os.tmpdir(), `cc-codex-bridge-names-${os.userInfo().uid}.lock`)
+  const lock = path.join(os.tmpdir(), `cc-subagent-bridge-names-${os.userInfo().uid}.lock`)
   for (;;) {
     try {
       fs.mkdirSync(lock)
@@ -336,20 +385,17 @@ async function withNameLock(task) {
 // thread/list leaves out threads that have no turn on disk yet, such as one
 // a helper beside this one named a moment ago; codex's name index has them.
 function indexedNames(codexHome) {
+  const names = new Map()
   try {
-    return fs
-      .readFileSync(path.join(codexHome, 'session_index.jsonl'), 'utf8')
-      .split('\n')
-      .flatMap(line => {
-        try {
-          return [JSON.parse(line).thread_name]
-        } catch {
-          return []
-        }
-      })
-  } catch {
-    return []
-  }
+    const index = fs.readFileSync(path.join(codexHome, 'session_index.jsonl'), 'utf8')
+    for (const line of index.split('\n')) {
+      try {
+        const { id, thread_name: name } = JSON.parse(line)
+        names.set(id ?? name, name)
+      } catch {}
+    }
+  } catch {}
+  return names.values()
 }
 
 async function nameThread(server, cwd, threadId, base) {
@@ -366,6 +412,7 @@ async function nameThread(server, cwd, threadId, base) {
 // `model` is the caller's own choice; `defaultModel` applies to a new thread only.
 function threadOverrides(req, isNew) {
   const overrides = {}
+  if (req.controlSocket) overrides.config = { 'features.default_mode_request_user_input': true }
   const model = req.model ?? (isNew ? req.defaultModel : undefined)
   if (model) overrides.model = model
   if (req.serviceTier) overrides.serviceTier = req.serviceTier
@@ -382,6 +429,7 @@ async function openThread(server, req) {
     const resumed = await server.request('thread/resume', {
       threadId: thread.id,
       cwd: req.cwd,
+      excludeTurns: true,
       ...threadOverrides(req, false),
     })
     return { resumed: true, response: resumed, name: resumed.thread?.name ?? req.name }
@@ -399,7 +447,9 @@ async function openThread(server, req) {
 async function run(req) {
   let threadId
   let turnId
+  let startingTurn = false
   let finished = false
+  let interrupting = false
   let usage
   let lastMessage = ''
   let pendingMessage
@@ -409,44 +459,91 @@ async function run(req) {
   const early = []
   // `call` events waiting for Claude's answer, by codex's call id.
   const calls = new Map()
+  const questions = createQuestions(emit)
+  const questionRequests = new Map()
+  const cancelQuestion = id => {
+    questionRequests.get(id)?.abort()
+    questionRequests.delete(id)
+  }
   // Commands the app server reported this turn, from their start (a script may
   // return while one still runs), and code-mode scripts seen in the rollout.
-  const reported = []
-  const startedItems = new Set()
+  const reported = new Map()
+  const startedItems = new Map()
   const scripts = new Map()
+  const fallback = new Map()
   let tail
 
-  // A script whose commands the app server did not all report shows as one command.
+  const recordNative = (command, startedAt) => {
+    const pending = reported.get(command) ?? []
+    pending.push(startedAt)
+    reported.set(command, pending)
+  }
+  const emitFallback = (event, matchNative, timing) => {
+    if (matchNative) {
+      const pending = fallback.get(event.command) ?? []
+      pending.push({ output: event.output.trimEnd(), exitCode: event.exitCode, ...timing })
+      fallback.set(event.command, pending)
+    }
+    emit(event)
+  }
+  // Rollout and RPC IDs differ. Match native commands only within the script's lifetime when timestamps are available.
+  const couldMatch = ({ openedAt, finishedAt }, startedAt) => !Number.isFinite(startedAt) ||
+    ((!Number.isFinite(openedAt) || openedAt <= startedAt) && (!Number.isFinite(finishedAt) || startedAt <= finishedAt))
+  const matchesFallback = (event, startedAt) => {
+    const pending = fallback.get(event.command)
+    const exitCode = event.exitCode ?? 0
+    if (!pending || event.status === 'declined' || (event.status === 'failed' && exitCode === 0)) return false
+    const output = event.output.trimEnd()
+    const index = pending.findIndex(result => couldMatch(result, startedAt) && result.output === output
+      && (result.exitCode ?? 0) === exitCode)
+    if (index < 0) return false
+    pending.splice(index, 1)
+    if (!pending.length) fallback.delete(event.command)
+    return true
+  }
+
+  // Report Code Mode results during the turn, even when its script has no native item.
   const readRollout = () => {
-    for (const line of tail?.read() ?? []) {
+    for (const line of tail.read()) {
       const payload = line.type === 'response_item' ? line.payload : undefined
       if (payload?.type === 'custom_tool_call' && payload.name === 'exec') {
-        scripts.set(payload.call_id, String(payload.input ?? ''))
+        scripts.set(payload.call_id, { script: String(payload.input ?? ''), openedAt: Date.parse(line.timestamp) })
         continue
       }
       if (payload?.type !== 'custom_tool_call_output' || !scripts.has(payload.call_id)) continue
-      const script = scripts.get(payload.call_id)
+      const { script, openedAt } = scripts.get(payload.call_id)
       scripts.delete(payload.call_id)
       if (!/exec_command\(/.test(script)) continue
       const commands = scriptCommands(script)
-      const missing = commands.filter(command => {
-        const at = reported.indexOf(command)
-        if (at < 0) return true
-        reported.splice(at, 1)
-        return false
-      })
-      if (commands.length > 0 && missing.length === 0) continue
+      const timing = { openedAt, finishedAt: Date.parse(line.timestamp) }
+      const missing = []
+      for (const [index, command] of commands.entries()) {
+        const pending = reported.get(command)
+        const at = pending?.findIndex(startedAt => couldMatch(timing, startedAt)) ?? -1
+        if (at < 0) missing.push({ index, command })
+        else if (pending.length === 1) reported.delete(command)
+        else pending.splice(at, 1)
+      }
+      if (commands.length && !missing.length) continue
       const parts = Array.isArray(payload.output) ? payload.output.map(part => String(part?.text ?? '')) : [String(payload.output ?? '')]
-      if (/^Script \w+/.test(parts[0] ?? '')) parts.shift()
-      const printed = printedObjects(parts.join(''))
+      const header = /^Script (\w+)\b/.exec(parts[0] ?? '')?.[1]
+      if (header) parts.shift()
+      const output = parts.join('')
       // Where the script printed each command's result, each shows on its own.
-      const outputs = printed.filter(o => typeof o?.output === 'string')
-      const results = missing.map(
-        (command, i) => outputs.find(o => o.command === command) ?? (outputs.length === missing.length ? outputs[i] : undefined),
-      )
+      const outputs = printedObjects(output).filter(result => typeof result?.output === 'string')
+      const byCommand = new Map()
+      for (const result of outputs) {
+        const matching = byCommand.get(result.command) ?? []
+        matching.push(result)
+        byCommand.set(result.command, matching)
+      }
+      const aligned = outputs.length === commands.length ? commands.map(command => byCommand.get(command)?.shift()) : null
+      const results = missing.map(({ index, command }, i) => aligned
+        ? aligned[index] ?? outputs[index]
+        : byCommand.get(command)?.shift() ?? (outputs.length === missing.length ? outputs[i] : undefined))
       if (missing.length > 0 && results.every(Boolean)) {
-        missing.forEach((command, i) =>
-          emit({
+        missing.forEach(({ command }, i) =>
+          emitFallback({
             type: 'command',
             id: `${payload.call_id}-${i}`,
             command,
@@ -454,23 +551,45 @@ async function run(req) {
             exitCode: typeof results[i].exit_code === 'number' ? results[i].exit_code : null,
             status: 'completed',
             durationMs: null,
-          }),
+          }, true, timing),
         )
         continue
       }
-      emit({
+      emitFallback({
         type: 'command',
         id: payload.call_id,
-        command: missing.length > 0 ? missing.join('\n') : script,
-        output: truncate(parts.join('')),
+        command: missing.length > 0 ? missing.map(({ command }) => command).join('\n') : script,
+        output: truncate(output),
         exitCode: null,
-        status: 'completed',
+        status: /^(?:failed|terminated|cancelled|canceled)$/.test(header ?? '') ? 'failed' : 'completed',
         durationMs: null,
-      })
+      }, missing.length === 1, timing)
     }
   }
 
-  const server = new AppServer(req.codexPath || 'codex', req.cwd, (method, params) => {
+  const server = new AppServer(req.codexPath || 'codex', req.cwd, async (method, params, id) => {
+    if (method === 'item/tool/requestUserInput' && req.controlSocket && !finished && !interrupting) {
+      const items = params.questions
+      if (!Array.isArray(items) || !items.length) return answerServerRequest(method)
+      if (items.some(question => question.isSecret)) {
+        emit({ type: 'note', text: 'Codex requested secret input. The bridge cannot collect secrets through Claude messages.' })
+        return answerServerRequest(method)
+      }
+      const pending = new AbortController()
+      questionRequests.set(id, pending)
+      try {
+        const result = await questions.ask({
+          text: describeUserInput(items),
+          summary: 'Codex needs your input',
+          parse: answer => parseUserInput(items, answer),
+          cancelled: CANCELLED_QUESTION,
+        }, pending.signal)
+        if (!pending.signal.aborted && result !== CANCELLED_QUESTION) return { result }
+      } finally {
+        if (questionRequests.get(id) === pending) questionRequests.delete(id)
+      }
+      return
+    }
     if (method !== 'item/tool/call') return answerServerRequest(method)
     return new Promise(resolve => {
       calls.set(params.callId, resolve)
@@ -486,13 +605,20 @@ async function run(req) {
   server.listeners.add((method, params) => {
     if (params.threadId && threadId && params.threadId !== threadId) return
     switch (method) {
+      case 'serverRequest/resolved':
+        cancelQuestion(params.requestId)
+        break
       case 'item/started':
         if (params.item?.type !== 'agentMessage' && params.item?.type !== 'reasoning') flushMessage()
         if (params.item?.type === 'commandExecution') {
           const command = innerCommand(params.item)
-          startedItems.add(params.item.id)
-          reported.push(command)
-          emit({ type: 'command-start', id: params.item.id, command })
+          const startedAt = params.startedAtMs
+          const mirrored = !fallback.get(command)?.some(result => couldMatch(result, startedAt))
+          startedItems.set(params.item.id, { startedAt, mirrored })
+          if (mirrored) {
+            recordNative(command, startedAt)
+            emit({ type: 'command-start', id: params.item.id, command })
+          }
         }
         break
       case 'item/completed': {
@@ -505,14 +631,26 @@ async function run(req) {
           break
         }
         const event = item && describeItem(item)
-        if (event?.type === 'command' && !startedItems.has(event.id)) reported.push(event.command)
+        if (event?.type === 'command') {
+          const start = startedItems.get(event.id)
+          startedItems.delete(event.id)
+          if (!start?.mirrored) {
+            const startedAt = start?.startedAt ?? params.completedAtMs
+            if (matchesFallback(event, startedAt)) break
+            recordNative(event.command, startedAt)
+          }
+        }
         if (event) emit(event)
         break
       }
       case 'turn/plan/updated':
         if (params.plan?.length) emit({ type: 'note', text: describePlan(params.plan) })
         break
+      case 'turn/started':
+        if (startingTurn && !turnId) turnId = params.turn?.id
+        break
       case 'thread/tokenUsage/updated':
+        if (!turnId || (params.turnId && params.turnId !== turnId)) break
         usage = params.tokenUsage
         if (usage?.last) emit({ type: 'usage', last: usage.last })
         break
@@ -522,6 +660,7 @@ async function run(req) {
       case 'turn/completed':
         if (turnId && params.turn?.id !== turnId) break
         finished = true
+        questions.cancelAll()
         resolveDone(params.turn)
         break
     }
@@ -533,33 +672,56 @@ async function run(req) {
   }
 
   const interrupt = async () => {
+    interrupting = true
+    questions.cancelAll()
     if (!threadId || !turnId || finished) return
     await server.request('turn/interrupt', { threadId, turnId }).catch(() => {})
   }
 
+  let control
+  let closing
+  const close = () => closing ??= (async () => {
+    questions.cancelAll()
+    try {
+      control?.close()
+      if (req.controlSocket) fs.rmSync(req.controlSocket, { force: true })
+    } finally {
+      await server.close()
+    }
+  })()
   let stopping = false
   const stop = async () => {
     if (stopping) return
     stopping = true
-    await Promise.race([interrupt().then(() => done), new Promise(r => setTimeout(r, 5000))])
-    server.close()
-    process.exit(130)
+    const interrupted = interrupt()
+    if (turnId && !finished) {
+      let timer
+      await Promise.race([interrupted.then(() => done), new Promise(resolve => { timer = setTimeout(resolve, 4000).unref() })])
+      clearTimeout(timer)
+    }
+    try {
+      await close()
+    } finally {
+      process.exit(130)
+    }
   }
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, stop)
   process.stdout.on('error', stop)
 
-  let control
   if (req.controlSocket) {
     fs.mkdirSync(path.dirname(req.controlSocket), { recursive: true, mode: 0o700 })
     fs.rmSync(req.controlSocket, { force: true })
     control = http.createServer(async (request, response) => {
-      let body = ''
-      for await (const chunk of request) body += chunk
       const reply = (status, payload) => {
+        if (response.destroyed) return
         response.writeHead(status, { 'content-type': 'application/json' })
         response.end(JSON.stringify(payload))
       }
       try {
+        request.setEncoding('utf8')
+        let body = ''
+        for await (const chunk of request) body += chunk
+        if (response.destroyed) return
         const data = JSON.parse(body || '{}')
         if (request.url === '/steer') {
           if (finished) return reply(409, { ok: false, reason: 'the codex turn has ended' })
@@ -576,6 +738,10 @@ async function run(req) {
           calls.delete(data.callId)
           answer({ result: { contentItems: [{ type: 'inputText', text: String(data.text ?? '') }], success: !data.isError } })
           return reply(200, { ok: true })
+        }
+        if (request.url === '/question-answer') {
+          const { status, reason } = questions.answer(data.questionId, data.answer)
+          return reply(status, { ok: status === 200, reason })
         }
         if (request.url === '/interrupt') {
           await interrupt()
@@ -616,25 +782,29 @@ async function run(req) {
 
     const opening = [req.input, ...early.splice(0)]
     for (const text of opening.slice(1)) emit({ type: 'steered', text })
+    startingTurn = true
     const started = await server.request('turn/start', {
       threadId,
       input: opening.map(text => ({ type: 'text', text, text_elements: [] })),
       ...(effort ? { effort } : {}),
     })
     turnId = started.turn.id
+    startingTurn = false
     emit({ type: 'turn', turnId })
     for (const text of early.splice(0)) await steer(text)
 
-    const tailing = setInterval(readRollout, 300)
+    const tailing = tail && setInterval(readRollout, 300)
     const turn = await Promise.race([
       done,
-      server.exited.then(({ code, signal }) => {
-        throw new Error(`codex app-server exited (${signal ?? code}): ${clip(server.stderr, 400)}`)
+      server.exited.then(({ code, signal, error }) => {
+        throw error ?? new Error(`codex app-server exited (${signal ?? code}): ${clip(server.stderr, 400)}`)
       }),
     ]).finally(() => clearInterval(tailing))
-    // The rollout's last lines can land just after the turn's end.
-    await new Promise(resolve => setTimeout(resolve, 200))
-    readRollout()
+    if (tail) {
+      // The rollout's last lines can land just after the turn's end.
+      await new Promise(resolve => setTimeout(resolve, 200))
+      readRollout()
+    }
     const final = pendingMessage ?? lastMessage
     pendingMessage = undefined
     emit({
@@ -646,66 +816,65 @@ async function run(req) {
       lastUsage: usage?.last ?? null,
     })
   } catch (err) {
-    emit({ type: 'error', message: err.message })
-    process.exitCode = 1
+    if (!stopping) {
+      emit({ type: 'error', message: err.message })
+      process.exitCode = 1
+    }
   } finally {
-    control?.close()
-    if (req.controlSocket) fs.rmSync(req.controlSocket, { force: true })
-    server.close()
+    await close()
   }
 }
 
-async function list(req) {
+async function list(server, req) {
+  const prefix = req.prefix ?? 'claude-subagent-'
+  const listed = await server.request('thread/list', {
+    cwd: req.cwd,
+    searchTerm: prefix,
+    limit: req.limit ?? 50,
+    sourceKinds: SOURCE_KINDS,
+  })
+  return {
+    type: 'threads',
+    data: (listed.data ?? [])
+      .filter(t => t.name?.startsWith(prefix))
+      .map(t => ({ id: t.id, name: t.name, model: t.model, updatedAt: t.updatedAt, path: t.path })),
+  }
+}
+
+async function config(server, req) {
+  const read = await server.request('config/read', { cwd: req.cwd })
+  const c = read.config ?? {}
+  return {
+    type: 'config',
+    config: {
+      model: c.model ?? null,
+      effort: c.model_reasoning_effort ?? null,
+      serviceTier: c.service_tier ?? null,
+      sandbox: c.sandbox_mode ?? null,
+      approvalPolicy: c.approval_policy ?? null,
+      approvalsReviewer: c.approvals_reviewer ?? null,
+    },
+  }
+}
+
+async function query(req) {
   const server = new AppServer(req.codexPath || 'codex', req.cwd)
   try {
     await server.initialize()
-    const listed = await server.request('thread/list', {
-      cwd: req.cwd,
-      searchTerm: req.prefix ?? 'claude-subagent-',
-      limit: req.limit ?? 50,
-      sourceKinds: SOURCE_KINDS,
-    })
-    emit({
-      type: 'threads',
-      data: (listed.data ?? [])
-        .filter(t => t.name?.startsWith(req.prefix ?? 'claude-subagent-'))
-        .map(t => ({ id: t.id, name: t.name, model: t.model, updatedAt: t.updatedAt, path: t.path })),
-    })
+    const reads = []
+    if (req.op !== 'list') reads.push(config(server, req))
+    if (req.op !== 'config') reads.push(list(server, req))
+    for (const event of await Promise.all(reads)) emit(event)
   } catch (err) {
     emit({ type: 'error', message: err.message })
     process.exitCode = 1
   } finally {
-    server.close()
-  }
-}
-
-async function config(req) {
-  const server = new AppServer(req.codexPath || 'codex', req.cwd)
-  try {
-    await server.initialize()
-    const read = await server.request('config/read', { cwd: req.cwd })
-    const c = read.config ?? {}
-    emit({
-      type: 'config',
-      config: {
-        model: c.model ?? null,
-        effort: c.model_reasoning_effort ?? null,
-        serviceTier: c.service_tier ?? null,
-        sandbox: c.sandbox_mode ?? null,
-        approvalPolicy: c.approval_policy ?? null,
-        approvalsReviewer: c.approvals_reviewer ?? null,
-      },
-    })
-  } catch (err) {
-    emit({ type: 'error', message: err.message })
-    process.exitCode = 1
-  } finally {
-    server.close()
+    await server.close()
   }
 }
 
 const req = JSON.parse(await readStdin())
-const ops = { run, list, config }
+const ops = { run, list: query, config: query, status: query }
 if (!ops[req.op]) {
   emit({ type: 'error', message: `unknown op ${req.op}` })
   process.exit(2)

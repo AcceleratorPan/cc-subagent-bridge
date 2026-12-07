@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Drives `agy acp --stdio` (ACP JSON-RPC 2.0 over stdio) for the cc-codex-bridge plugin.
+// Drives `agy acp --stdio` (ACP JSON-RPC 2.0 over stdio) for the cc-subagent-bridge plugin.
 //
 // Reads one JSON request on stdin and writes JSONL events on stdout:
-//   op "run"   -> ready, thread, (message | command-start | command | patch | note | steered | usage)*, final
+//   op "run"   -> ready, thread, (message | command-start | command | patch | note | question | steered | usage)*, final
 //   op "list"  -> sessions  (claude-subagent-* sessions of a cwd from local index)
 //   op "usage" -> usage     (stdout summary of `agy usage`)
 
@@ -12,14 +12,18 @@ import http from 'node:http'
 import path from 'node:path'
 import { AcpClient } from './agy/acp-client.mjs'
 import { buildAgyArgs } from './agy/args.mjs'
+import { elicitationQuestion } from './agy/elicitation.mjs'
 import { classifyError, isSessionNotFoundError } from './agy/errors.mjs'
 import { AcpMapper } from './agy/mapper.mjs'
 import { decidePermission } from './agy/permission.mjs'
 import { claimName, find as findSession, findById as findSessionById, list as listSessions, remove as removeSession, touch as touchSession } from './agy/session-store.mjs'
+import { createQuestions } from './bridge-questions.mjs'
 
 const VERSION = '0.4.0'
 const USAGE_LIMIT = 1500
 const MAX_PREEMPTS = 5
+const CANCEL_GRACE_MS = 4000
+const STOP_TIMEOUT_MS = 5500
 
 const emit = event => {
   try {
@@ -28,6 +32,7 @@ const emit = event => {
 }
 
 async function readStdin() {
+  process.stdin.setEncoding('utf8')
   let text = ''
   for await (const chunk of process.stdin) text += chunk
   return text
@@ -60,26 +65,41 @@ function mapUsage(rawUsage) {
   }
 }
 
-async function applySessionConfig(client, sessionId, openRes, req, created, storedModel) {
+const COMPOUND_EFFORT_RE = /-(low|medium|high|xhigh)$/i
+
+async function applySessionConfig(client, sessionId, openRes, req, created, stored, assertActive) {
   let configOptions = openRes?.configOptions
-  let effectiveModel = openRes?.models?.currentModelId ?? findConfigOption(configOptions, 'model')?.currentValue ?? null
+  let modeSnapshotCurrent = true
+  const currentModelId = openRes?.models?.currentModelId
+  const currentBaseModel = findConfigOption(configOptions, 'model')?.currentValue
+  let effectiveModel = currentModelId ?? currentBaseModel ?? null
   let effectiveEffort = findConfigOption(configOptions, 'thought_level')?.currentValue ?? null
 
-  const requestedModel = req.model ?? (created ? req.defaultModel : (storedModel ?? req.defaultModel))
+  const requestedModel = req.model ?? (created ? req.defaultModel : stored?.model)
   let usedCompoundModel = false
 
   if (requestedModel) {
-    const isCompound = isCompoundModelId(openRes, requestedModel)
-    if (isCompound) usedCompoundModel = true
-    if (requestedModel !== effectiveModel) {
+    usedCompoundModel = isCompoundModelId(openRes, requestedModel)
+    const currentModel = usedCompoundModel ? currentModelId : currentBaseModel ?? currentModelId
+    const compoundEffort = usedCompoundModel ? COMPOUND_EFFORT_RE.exec(requestedModel)?.[1].toLowerCase() : undefined
+    if (requestedModel === currentModel && (!compoundEffort || !effectiveEffort || compoundEffort === effectiveEffort)) {
+      effectiveModel = requestedModel
+      effectiveEffort = compoundEffort ?? effectiveEffort
+    } else {
+      modeSnapshotCurrent = false
       try {
-        if (isCompound) {
+        if (usedCompoundModel) {
           await client.request('session/set_model', { sessionId, modelId: requestedModel }, 15_000)
           effectiveModel = requestedModel
+          effectiveEffort = compoundEffort ?? effectiveEffort
         } else {
           const res = await client.request('session/set_config_option', { sessionId, configId: 'model', value: requestedModel }, 15_000)
-          if (Array.isArray(res?.configOptions)) configOptions = res.configOptions
+          if (Array.isArray(res?.configOptions)) {
+            configOptions = res.configOptions
+            modeSnapshotCurrent = true
+          }
           effectiveModel = findConfigOption(configOptions, 'model')?.currentValue ?? requestedModel
+          effectiveEffort = findConfigOption(configOptions, 'thought_level')?.currentValue ?? effectiveEffort
         }
       } catch (err) {
         if (classifyError(err, client.stderr).halt) throw err
@@ -88,55 +108,71 @@ async function applySessionConfig(client, sessionId, openRes, req, created, stor
     }
   }
 
+  assertActive()
   const thoughtOpt = findConfigOption(configOptions, 'thought_level')
   const explicitEffort = req.effort
   const stepEffort = req.effortStep
-  const defaultEffort = !usedCompoundModel ? req.defaultEffort : undefined
-  let targetEffort = explicitEffort ?? defaultEffort
+  const previousEffort = !created && (!req.model || req.model === stored?.model) ? stored?.effort : undefined
+  const defaultEffort = created && !usedCompoundModel ? req.defaultEffort : undefined
+  let targetEffort = explicitEffort ?? (usedCompoundModel ? undefined : previousEffort) ?? defaultEffort
 
   if (!explicitEffort && stepEffort && thoughtOpt?.options?.length) {
     const values = thoughtOpt.options.map(o => o.value)
-    const curIdx = values.indexOf(thoughtOpt.currentValue)
+    const curEffort = previousEffort ?? effectiveEffort ?? thoughtOpt.currentValue
+    const curIdx = values.indexOf(curEffort)
     const baseIdx = curIdx >= 0 ? curIdx : Math.min(1, values.length - 1)
     const nextIdx = Math.min(values.length - 1, Math.max(0, baseIdx + stepEffort))
     targetEffort = values[nextIdx]
   }
 
   if (targetEffort && targetEffort !== effectiveEffort) {
+    modeSnapshotCurrent = false
     try {
       const res = await client.request('session/set_config_option', { sessionId, configId: 'thought_level', value: targetEffort }, 15_000)
-      if (Array.isArray(res?.configOptions)) configOptions = res.configOptions
+      if (Array.isArray(res?.configOptions)) {
+        configOptions = res.configOptions
+        modeSnapshotCurrent = true
+      }
       effectiveEffort = findConfigOption(configOptions, 'thought_level')?.currentValue ?? targetEffort
+      const baseModel = findConfigOption(configOptions, 'model')?.currentValue
+      if (baseModel) {
+        effectiveModel = baseModel
+      } else if (effectiveModel && COMPOUND_EFFORT_RE.test(effectiveModel)) {
+        effectiveModel = effectiveModel.replace(COMPOUND_EFFORT_RE, '')
+      }
     } catch (err) {
       if (classifyError(err, client.stderr).halt) throw err
       emit({ type: 'note', text: `agy could not set effort ${targetEffort}: ${err.message}; using default` })
     }
   }
 
-  if (req.permission === 'read-only') {
+  assertActive()
+  if (req.permission === 'read-only' && (!modeSnapshotCurrent || findConfigOption(configOptions, 'mode')?.currentValue !== 'plan')) {
     try {
-      await client.request('session/set_config_option', { sessionId, configId: 'mode', value: 'plan' }, 15_000)
+      const res = await client.request('session/set_config_option', { sessionId, configId: 'mode', value: 'plan' }, 15_000)
+      const mode = findConfigOption(res?.configOptions, 'mode')?.currentValue
+      if (mode && mode !== 'plan') throw new Error(`agy remained in ${mode} mode`)
     } catch (err) {
+      assertActive()
       if (classifyError(err, client.stderr).halt) throw err
       try {
-        await client.request('session/set_mode', { sessionId, modeId: 'plan' }, 15_000)
+        const res = await client.request('session/set_mode', { sessionId, modeId: 'plan' }, 15_000)
+        const mode = res?.modeId ?? findConfigOption(res?.configOptions, 'mode')?.currentValue
+        if (mode && mode !== 'plan') throw new Error(`agy remained in ${mode} mode`)
       } catch (modeErr) {
         if (classifyError(modeErr, client.stderr).halt) throw modeErr
-        emit({ type: 'note', text: `agy could not switch to plan mode: ${modeErr.message}` })
+        throw new Error(`agy could not enable read-only plan mode: ${modeErr.message}`)
       }
     }
   }
 
   const effortApplied = Boolean(explicitEffort || stepEffort || (!usedCompoundModel && defaultEffort))
-  if (
+  const redundantEffort =
     effectiveEffort &&
     effectiveModel &&
     ((usedCompoundModel && !effortApplied) || effectiveModel.toLowerCase().endsWith(`-${String(effectiveEffort).toLowerCase()}`))
-  ) {
-    effectiveEffort = null
-  }
 
-  return { effectiveModel, effectiveEffort }
+  return { effectiveModel, effectiveEffort, reportEffort: redundantEffort ? null : effectiveEffort }
 }
 
 async function run(req) {
@@ -146,12 +182,15 @@ async function run(req) {
   const permission = req.permission ?? 'workspace-auto'
   const steerMode = req.steerMode === 'interrupt-and-resend' ? 'interrupt-and-resend' : 'queue'
   const agyArgs = buildAgyArgs({ sandbox, permission })
+  const questions = createQuestions(emit)
 
   let sessionId
   let promptSent = false
   let finished = false
   let userCancelRequested = false
   let preempting = false
+  let preemptCount = 0
+  let pendingClaim
   let control
   let client
   let mapper
@@ -163,6 +202,9 @@ async function run(req) {
   const preemptiveSteers = []
   let callSeq = 0
   const pendingCalls = new Map()
+  const assertActive = () => {
+    if (userCancelRequested) throw new Error('agy was cancelled')
+  }
 
   const cancelPendingCalls = (reason = 'Cancelled') => {
     for (const [, resolve] of pendingCalls) {
@@ -172,7 +214,9 @@ async function run(req) {
   }
 
   const requestCancel = () => {
+    if (userCancelRequested || finished) return
     userCancelRequested = true
+    pendingClaim?.resolve(false)
     client?.cancelPendingServerRequests()
     cancelPendingCalls()
     if (sessionId && promptSent && !finished) {
@@ -180,15 +224,20 @@ async function run(req) {
     }
   }
 
-  let stopping = false
-  const stop = async () => {
-    if (stopping) return
-    stopping = true
-    requestCancel()
-    await Promise.race([promptDone, new Promise(r => setTimeout(r, 5000))])
+  let shutdownDeadline
+  let closing
+  const closeResources = () => closing ??= (async () => {
     control?.close()
     if (req.controlSocket) fs.rmSync(req.controlSocket, { force: true })
-    await client?.close()
+    await client?.close(shutdownDeadline === undefined ? undefined : shutdownDeadline - performance.now())
+  })()
+
+  const stop = async () => {
+    if (shutdownDeadline !== undefined) return
+    shutdownDeadline = performance.now() + STOP_TIMEOUT_MS
+    requestCancel()
+    await Promise.race([promptDone, new Promise(r => setTimeout(r, CANCEL_GRACE_MS).unref())])
+    await closeResources()
     process.exit(130)
   }
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, stop)
@@ -198,16 +247,19 @@ async function run(req) {
     fs.mkdirSync(path.dirname(req.controlSocket), { recursive: true, mode: 0o700 })
     fs.rmSync(req.controlSocket, { force: true })
     control = http.createServer(async (request, response) => {
-      let body = ''
-      for await (const chunk of request) body += chunk
       const reply = (status, payload) => {
+        if (response.destroyed) return
         response.writeHead(status, { 'content-type': 'application/json' })
         response.end(JSON.stringify(payload))
       }
       try {
+        request.setEncoding('utf8')
+        let body = ''
+        for await (const chunk of request) body += chunk
+        if (response.destroyed) return
         const data = JSON.parse(body || '{}')
         if (request.url === '/steer') {
-          if (finished) {
+          if (finished || userCancelRequested) {
             return reply(409, { ok: false, reason: 'agy already finished' })
           }
           const text = String(data.text ?? '')
@@ -215,7 +267,10 @@ async function run(req) {
             early.push(text)
             return reply(202, { ok: true, queued: true })
           }
-          if (steerMode === 'interrupt-and-resend' && !userCancelRequested) {
+          if (steerMode === 'interrupt-and-resend') {
+            if (preemptCount >= MAX_PREEMPTS) {
+              return reply(409, { ok: false, reason: 'agy reached the mid-turn redirect limit', deferToNextTurn: true })
+            }
             preemptiveSteers.push(text)
             if (!preempting) {
               preempting = true
@@ -225,23 +280,27 @@ async function run(req) {
             }
             return reply(200, { ok: true, preempting: true })
           }
-          return reply(409, { ok: false, reason: 'agy cannot take messages mid-turn' })
+          return reply(409, { ok: false, reason: 'agy cannot take messages mid-turn', deferToNextTurn: true })
         }
         if (request.url === '/interrupt') {
           requestCancel()
           return reply(200, { ok: true })
         }
+        if (request.url === '/session-claim') {
+          if (!pendingClaim || data.threadId !== pendingClaim.threadId) {
+            return reply(404, { ok: false, reason: 'unknown session claim' })
+          }
+          pendingClaim.resolve(data.granted === true)
+          return reply(200, { ok: true })
+        }
         if (request.url === '/outbound-call') {
+          if (userCancelRequested || preempting || finished) return reply(409, { ok: false, reason: 'agy turn is no longer taking tool calls' })
           const callId = `agy-call-${++callSeq}`
           const answerPromise = new Promise(resolve => {
             pendingCalls.set(callId, resolve)
-          })
-          request.on('close', () => {
-            const pending = pendingCalls.get(callId)
-            if (pending) {
-              pendingCalls.delete(callId)
-              pending({ text: 'Bridge caller closed connection', isError: true })
-            }
+            response.once('close', () => {
+              if (pendingCalls.delete(callId)) resolve()
+            })
           })
           emit({
             type: 'call',
@@ -259,6 +318,10 @@ async function run(req) {
           resolve({ text: String(data.text ?? ''), isError: Boolean(data.isError) })
           return reply(200, { ok: true })
         }
+        if (request.url === '/question-answer') {
+          const { status, reason } = questions.answer(data?.questionId, data?.answer)
+          return reply(status, reason ? { ok: false, reason } : { ok: true })
+        }
         reply(404, { ok: false })
       } catch (err) {
         reply(500, { ok: false, reason: err.message })
@@ -268,6 +331,21 @@ async function run(req) {
   }
   emit({ type: 'ready' })
 
+  const claimSession = async threadId => {
+    if (userCancelRequested) return false
+    if (!req.claimSession) return true
+    if (!control) throw new Error('agy session ownership requires a control socket')
+    let timer
+    return new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('timed out waiting for agy session ownership')), 10_000)
+      pendingClaim = { threadId, resolve }
+      emit({ type: 'session-claim', threadId })
+    }).finally(() => {
+      clearTimeout(timer)
+      pendingClaim = undefined
+    })
+  }
+
   try {
     mapper = new AcpMapper({ permission, replaying: true })
     client = new AcpClient(agyPath, agyArgs, cwd, {
@@ -276,9 +354,21 @@ async function run(req) {
         if (sessionId && params?.sessionId && params.sessionId !== sessionId) return
         for (const ev of mapper.onUpdate(params?.update)) emit(ev)
       },
-      onRequest: async (method, params) => {
+      onRequest: async (method, params, signal) => {
+        if (method === 'elicitation/create') {
+          if (!req.controlSocket || params.mode !== 'form') {
+            return { error: { code: -32602, message: 'This bridge only supports ACP form questions through Claude.' } }
+          }
+          if (userCancelRequested || preempting || finished) return { result: { action: 'cancel' } }
+          if (!promptSent || params.sessionId !== sessionId) {
+            return { error: { code: -32602, message: 'This bridge only accepts questions for the running AGY session.' } }
+          }
+          const question = elicitationQuestion(params)
+          if (!question) return { error: { code: -32602, message: 'Unsupported AGY form schema.' } }
+          return { result: await questions.ask(question, signal) }
+        }
         if (method !== 'session/request_permission') {
-          return { error: { code: -32601, message: `cc-codex-bridge does not handle ${method}` } }
+          return { error: { code: -32601, message: `cc-subagent-bridge does not handle ${method}` } }
         }
         if (userCancelRequested || preempting) {
           return { result: { outcome: { outcome: 'cancelled' } } }
@@ -300,8 +390,9 @@ async function run(req) {
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
+          ...(req.controlSocket ? { elicitation: { form: {} } } : {}),
         },
-        clientInfo: { name: 'cc-codex-bridge', version: VERSION },
+        clientInfo: { name: 'cc-subagent-bridge', version: VERSION },
       },
       30_000,
     )
@@ -330,18 +421,29 @@ async function run(req) {
 
     if (targetSessionId) {
       if (supportsResume || supportsLoad) {
-        const method = supportsResume ? 'session/resume' : 'session/load'
-        try {
-          openRes = await client.request(method, { sessionId: targetSessionId, cwd, mcpServers }, 60_000)
-          sessionId = openRes?.sessionId || targetSessionId
-          resumed = true
-        } catch (err) {
-          if (!isSessionNotFoundError(err)) throw err
-          await removeSession(targetSessionId, req.storePath)
-          emit({
-            type: 'note',
-            text: `previous agy session ${targetSessionId} no longer exists; started a new one (its context is not carried over)`,
-          })
+        if (await claimSession(targetSessionId)) {
+          const method = supportsResume ? 'session/resume' : 'session/load'
+          try {
+            openRes = await client.request(method, { sessionId: targetSessionId, cwd, mcpServers }, 60_000)
+            sessionId = openRes?.sessionId || targetSessionId
+            if (sessionId !== targetSessionId && !await claimSession(sessionId)) {
+              throw new Error(`agy session ${sessionId} is in use by another agent`)
+            }
+            resumed = true
+          } catch (err) {
+            assertActive()
+            if (classifyError(err, client.stderr).halt || !isSessionNotFoundError(err)) throw err
+            await removeSession(targetSessionId, req.storePath)
+            emit({
+              type: 'note',
+              text: `previous agy session ${targetSessionId} no longer exists; started a new one (its context is not carried over)`,
+            })
+          }
+        } else {
+          if (req.sessionId || userCancelRequested) {
+            throw new Error(`agy session ${targetSessionId} is in use by another agent`)
+          }
+          emit({ type: 'note', text: `agy session ${targetSessionId} is in use by another agent; starting a new one` })
         }
       } else {
         emit({
@@ -352,40 +454,40 @@ async function run(req) {
     }
 
     if (!openRes) {
+      assertActive()
       openRes = await client.request('session/new', { cwd, mcpServers }, 60_000)
       sessionId = openRes.sessionId
+      if (!await claimSession(sessionId)) throw new Error(`agy session ${sessionId} is in use by another agent`)
       created = true
       resumed = false
     }
 
+    assertActive()
     mapper.endReplay()
 
-    const { effectiveModel, effectiveEffort } = await applySessionConfig(client, sessionId, openRes, req, created, existing?.model)
+    const { effectiveModel, effectiveEffort, reportEffort } = await applySessionConfig(client, sessionId, openRes, req, created, existing, assertActive)
+    assertActive()
+    const configuration = { model: effectiveModel ?? undefined, effort: effectiveEffort }
 
     if (created) {
       const baseName = req.name || existing?.name || `claude-subagent-${String(sessionId).slice(0, 8)}`
-      resolvedName = await claimName(cwd, baseName, sessionId, effectiveModel, req.storePath)
+      resolvedName = await claimName(cwd, baseName, sessionId, configuration, req.storePath)
     } else {
-      await touchSession(sessionId, { ...(effectiveModel ? { model: effectiveModel } : {}) }, req.storePath)
+      await touchSession(sessionId, configuration, req.storePath)
       if (!resolvedName && req.name) resolvedName = req.name
     }
 
+    assertActive()
     emit({
       type: 'thread',
       threadId: sessionId,
       name: resolvedName,
       resumed,
       model: effectiveModel,
-      effort: effectiveEffort,
+      effort: reportEffort,
       sandbox,
       permission,
     })
-
-    if (userCancelRequested) {
-      finished = true
-      emit({ type: 'final', status: 'interrupted', text: '', error: null, warnings: [], usage: null })
-      return
-    }
 
     const earlyTexts = early.splice(0)
     for (const text of earlyTexts) emit({ type: 'steered', text })
@@ -395,8 +497,8 @@ async function run(req) {
     currentBlocks.push({ type: 'text', text: req.input })
     for (const text of earlyTexts) currentBlocks.push({ type: 'text', text })
 
-    const originalInput = [req.input, ...earlyTexts].filter(Boolean).join('\n\n')
-    let preemptCount = 0
+    let originalInput = [req.input, ...earlyTexts].filter(Boolean).join('\n\n')
+    const redirects = []
     let promptRes
     let lastUsage = null
     const totalUsage = {
@@ -410,6 +512,7 @@ async function run(req) {
     for (;;) {
       promptSent = true
       promptRes = await client.request('session/prompt', { sessionId, prompt: currentBlocks }, null)
+      client.cancelPendingServerRequests()
       const mappedUsage = mapUsage(promptRes?.usage)
       if (mappedUsage) {
         lastUsage = mappedUsage
@@ -420,18 +523,25 @@ async function run(req) {
         totalUsage.outputTokens += mappedUsage.outputTokens
         totalUsage.reasoningOutputTokens += mappedUsage.reasoningOutputTokens
       }
-      if (preempting && !userCancelRequested && preemptiveSteers.length > 0 && preemptCount < MAX_PREEMPTS) {
+      if (preempting && !userCancelRequested) {
         preemptCount++
         preempting = false
         const steered = preemptiveSteers.splice(0)
         for (const ev of mapper.flushInterruptedTools()) emit(ev)
         for (const text of steered) emit({ type: 'steered', text })
-        const combined =
-          '[Interrupted and redirected by Claude mid-turn]\n\n' +
-          `Original task (interrupted before completion):\n${originalInput}\n\n` +
-          `New instruction from Claude:\n${steered.join('\n\n')}\n\n` +
-          'Continue in this same session, prioritizing the new instruction while keeping any relevant parts of the original task.'
-        currentBlocks = [{ type: 'text', text: combined }]
+        if (promptRes?.stopReason === 'cancelled') {
+          redirects.push(...steered)
+          const combined =
+            '[Interrupted and redirected by Claude mid-turn]\n\n' +
+            `Original task (interrupted before completion):\n${originalInput}\n\n` +
+            `New instructions from Claude (in order received):\n${redirects.join('\n\n')}\n\n` +
+            'Continue in this same session, prioritizing the latest instructions while keeping relevant parts of the original task.'
+          currentBlocks = [{ type: 'text', text: combined }]
+        } else {
+          originalInput = steered.join('\n\n')
+          redirects.length = 0
+          currentBlocks = steered.map(text => ({ type: 'text', text }))
+        }
         continue
       }
       break
@@ -445,7 +555,7 @@ async function run(req) {
     let status = 'completed'
     let error = null
     const warnings = [...fin.warnings]
-    if (stopReason === 'cancelled') {
+    if (userCancelRequested || stopReason === 'cancelled') {
       status = 'interrupted'
     } else if (stopReason === 'refusal') {
       status = 'failed'
@@ -489,11 +599,10 @@ async function run(req) {
       }
     }
   } finally {
+    client?.cancelPendingServerRequests()
     cancelPendingCalls('AGY helper ended before responding')
     resolvePromptDone()
-    control?.close()
-    if (req.controlSocket) fs.rmSync(req.controlSocket, { force: true })
-    await client?.close()
+    await closeResources()
   }
 }
 
@@ -524,17 +633,17 @@ async function usage(req) {
         } catch {}
         reject(new Error('agy usage timed out'))
       }, 20_000)
-      child.stdout.on('data', d => {
-        out += d.toString('utf8')
+      child.stdout.setEncoding('utf8').on('data', d => {
+        out += d
       })
-      child.stderr.on('data', d => {
-        errOut += d.toString('utf8')
+      child.stderr.setEncoding('utf8').on('data', d => {
+        errOut += d
       })
       child.on('error', e => {
         clearTimeout(timer)
         reject(e)
       })
-      child.on('exit', code => {
+      child.on('close', code => {
         clearTimeout(timer)
         if (code === 0) resolve(out.trim())
         else reject(new Error(errOut.trim() || `agy usage exited with ${code}`))

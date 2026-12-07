@@ -9,7 +9,7 @@ if (!process.argv.includes('app-server')) {
   process.exit(2)
 }
 
-const STATE_FILE = process.env.FAKE_CODEX_STATE || path.join(os.tmpdir(), 'cc-codex-bridge-fake-codex.json')
+const STATE_FILE = process.env.FAKE_CODEX_STATE || path.join(os.tmpdir(), 'cc-subagent-bridge-fake-codex.json')
 
 function normCwd(cwd) {
   try {
@@ -108,6 +108,7 @@ function startTurn(params) {
       if (turn.interrupted) return
       notify('thread/tokenUsage/updated', {
         threadId,
+        turnId,
         tokenUsage: {
           total: { inputTokens: 1200, cachedInputTokens: 200, outputTokens: 80, reasoningOutputTokens: 10 },
           last: { inputTokens: 1200, cachedInputTokens: 200, outputTokens: 80, reasoningOutputTokens: 10 },
@@ -128,7 +129,94 @@ function startTurn(params) {
     turn.timers.push(t1, t2)
   }
 
-  if (text.includes('WAIT_FOR_INTERRUPT')) {
+  const questionsScenario = process.env.FAKE_CODEX_QUESTIONS
+  if (questionsScenario && questionsScenario !== 'off') {
+    const liveCommand = process.env.FAKE_CODEX_LIVE_QUESTION &&
+      { type: 'commandExecution', id: 'waiting-command', command: 'echo awaiting-answer' }
+    if (liveCommand) {
+      turn.timers.push(setTimeout(() => notify('item/started', { threadId, startedAtMs: Date.now(), item: liveCommand }), 5))
+    }
+    const ask = (id, questions) => send({
+      id,
+      method: 'item/tool/requestUserInput',
+      params: { threadId, turnId, itemId: id, isBlocking: true, questions },
+    })
+    const question = { id: 'detail', header: 'Detail', question: 'What should the report mention?' }
+    const replies = new Map()
+    turn.onQuestionReply = (id, result) => {
+      replies.set(id, result)
+      if (!replies.has('q-1') || (questionsScenario === 'answers' && !replies.has('q-2'))) return
+      if (liveCommand) notify('item/completed', { threadId, item: { ...liveCommand, status: 'completed', exitCode: 0, aggregatedOutput: 'Answered' } })
+      notify('item/completed', {
+        threadId,
+        item: { type: 'agentMessage', id: `msg_${turnId}`, text: JSON.stringify(Object.fromEntries(replies)) },
+      })
+      notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed', error: null } })
+      clearActiveTurn()
+    }
+    turn.timers.push(setTimeout(() => {
+      if (questionsScenario === 'resolve') {
+        ask('q-expired', [question])
+        notify('serverRequest/resolved', { threadId, requestId: 'q-expired' })
+        ask('q-1', [{ ...question, question: 'Can you continue?' }])
+      } else if (questionsScenario === 'secret') {
+        ask('q-1', [{ ...question, isSecret: true }])
+      } else {
+        ask('q-1', [
+          {
+            id: 'format', header: 'Format', question: 'Which report format?',
+            options: [{ label: 'Markdown', description: 'A Markdown report' }, { label: 'Text', description: 'A plain text report' }],
+          },
+          question,
+        ])
+        ask('q-2', [{
+          id: 'sections', header: 'Sections', question: 'Which sections should it include?', isOther: true,
+          options: [{ label: 'Results', description: 'Only findings' }],
+        }])
+      }
+    }, 20))
+  } else if (thread?.path) {
+    const startCommand = (id, command, startedAtMs = Date.now()) => notify('item/started', {
+      threadId, startedAtMs, item: { type: 'commandExecution', id, command },
+    })
+    const endCommand = (id, command, aggregatedOutput) => notify('item/completed', {
+      threadId, item: { type: 'commandExecution', id, command, aggregatedOutput, exitCode: 0, status: 'completed' },
+    })
+    turn.timers.push(setTimeout(() => {
+      const startedAtMs = Date.now()
+      const repeat = 'echo repeat'
+      const commands = ['echo live', repeat, repeat, 'echo missing']
+      const results = ['live', 'first', 'second', 'missing']
+      startCommand('native-prior', commands[3], startedAtMs - 10)
+      endCommand('native-prior', commands[3], 'before the script\n')
+      const write = (payload, at) => fs.appendFileSync(thread.path, JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'response_item', payload }) + '\n')
+      write({
+        type: 'custom_tool_call', call_id: 'script', name: 'exec',
+        input: commands.map(cmd => `await exec_command(${JSON.stringify({ cmd })})`).join('\n'),
+      }, startedAtMs)
+      startCommand('native-early', commands[0], startedAtMs)
+      endCommand('native-early', commands[0], 'live\n')
+      write({
+        type: 'custom_tool_call_output', call_id: 'script',
+        output: commands.map((command, i) => ({ text: JSON.stringify({ command, output: results[i], exit_code: 0 }) })),
+      }, startedAtMs + 1)
+      write({ type: 'custom_tool_call', call_id: 'script-failure', name: 'exec', input: 'await exec_command({cmd: "echo failed"})' }, startedAtMs + 1)
+      write({ type: 'custom_tool_call_output', call_id: 'script-failure',
+        output: [{ text: 'Script failed\nWall time 0.0 seconds\nOutput:\n' }, { text: 'Script error: stopped' }],
+      }, startedAtMs + 2)
+      const reportLaterRun = () => {
+        startCommand('native-before-poll', commands[3])
+        endCommand('native-before-poll', commands[3], 'missing\n')
+      }
+      turn.timers.push(setTimeout(reportLaterRun, 20))
+      turn.finishSlow = () => {
+        startCommand('native-late', repeat, startedAtMs)
+        endCommand('native-late', repeat, 'first\n')
+        startCommand('native-separate', repeat)
+        finishTurn('native-separate', repeat, 'second\n', 0, 'completed', 1)
+      }
+    }, 20))
+  } else if (text.includes('WAIT_FOR_INTERRUPT')) {
     const cmdId = `cmd_wait_${turnSeq}`
     const cmdLine = "/bin/zsh -lc 'sleep 30'"
     const t0 = setTimeout(() => {
@@ -192,10 +280,22 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
   const { id, method, params = {} } = msg
   if (id === undefined) return
+  if (method === undefined) {
+    activeTurn?.onQuestionReply?.(id, msg.result)
+    return
+  }
+  const questionsScenario = process.env.FAKE_CODEX_QUESTIONS
+  if (questionsScenario && (method === 'thread/start' || method === 'thread/resume')) {
+    const canAsk = params.config?.['features.default_mode_request_user_input'] === true
+    if (canAsk !== (questionsScenario !== 'off')) {
+      send({ id, error: { code: -32602, message: 'Unexpected default-mode question feature configuration' } })
+      return
+    }
+  }
 
   switch (method) {
     case 'initialize':
-      respond(id, { codexHome: null })
+      respond(id, { codexHome: process.env.FAKE_CODEX_HOME || null })
       break
     case 'config/read':
       respond(id, {
@@ -215,17 +315,18 @@ createInterface({ input: process.stdin }).on('line', line => {
       const threadId = `01900000-0000-7000-8000-${String(n).padStart(12, '0')}`
       const cwd = normCwd(params.cwd || process.cwd())
       const model = params.model || 'fake-codex-1'
+      const rollout = process.env.FAKE_CODEX_ROLLOUT || null
       state.threads.push({
         id: threadId,
         name: null,
         cwd,
         model,
         updatedAt: Math.floor(Date.now() / 1000),
-        path: null,
+        path: rollout,
       })
       saveState(state)
       respond(id, {
-        thread: { id: threadId, name: null, path: null },
+        thread: { id: threadId, name: null, path: rollout },
         model,
         reasoningEffort: 'high',
         serviceTier: params.serviceTier || 'default',
@@ -250,11 +351,12 @@ createInterface({ input: process.stdin }).on('line', line => {
       const state = loadState()
       const cwd = params.cwd ? normCwd(params.cwd) : undefined
       const term = params.searchTerm || ''
-      const data = state.threads
+      const matches = state.threads
         .filter(t => (!cwd || t.cwd === cwd) && (!term || (t.name && t.name.includes(term))))
         .sort((a, b) => b.updatedAt - a.updatedAt)
-        .slice(0, params.limit || 50)
-      respond(id, { data })
+      const offset = Number(params.cursor || 0)
+      const end = offset + (params.limit || 50)
+      respond(id, { data: matches.slice(offset, end), nextCursor: end < matches.length ? String(end) : null })
       break
     }
     case 'thread/resume': {
@@ -269,6 +371,11 @@ createInterface({ input: process.stdin }).on('line', line => {
         sandbox: { type: params.sandbox || 'workspace-write' },
         approvalPolicy: params.approvalPolicy || 'never',
         approvalsReviewer: params.approvalsReviewer || 'user',
+      })
+      notify('thread/tokenUsage/updated', {
+        threadId: params.threadId,
+        turnId: 'previous-turn',
+        tokenUsage: { last: { inputTokens: 9999 }, total: { inputTokens: 9999 } },
       })
       break
     }
@@ -307,7 +414,9 @@ createInterface({ input: process.stdin }).on('line', line => {
             },
           })
         }
-        notify('turn/completed', { threadId: turn.threadId, turn: { id: turn.turnId, status: 'interrupted', error: null } })
+        const complete = () => notify('turn/completed', { threadId: turn.threadId, turn: { id: turn.turnId, status: 'interrupted', error: null } })
+        if (turn.onQuestionReply) setTimeout(complete, 50)
+        else complete()
       }
       respond(id, {})
       break
@@ -317,4 +426,10 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
 })
 
-process.stdin.on('end', () => process.exit(0))
+if (process.env.FAKE_CODEX_STUBBORN_PID) {
+  fs.writeFileSync(process.env.FAKE_CODEX_STUBBORN_PID, String(process.pid))
+  process.on('SIGTERM', () => {})
+  setInterval(() => {}, 1000)
+} else {
+  process.stdin.on('end', () => process.exit(0))
+}

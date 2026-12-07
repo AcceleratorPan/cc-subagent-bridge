@@ -13,7 +13,7 @@ function makeCtx(input: string, overrides: Partial<RunContext> = {}): RunContext
     facts: { backend: 'codex', description: 'Fix build script', permissionMode: 'default', effort: 'high' },
     description: 'Fix build script',
     cwd: '/repo',
-    socket: '/tmp/cc-codex-bridge/agent_1.sock',
+    socket: '/tmp/cc-subagent-bridge/agent_1.sock',
     continuing: false,
     forceFresh: false,
     agentEffort: 'high',
@@ -34,7 +34,7 @@ describe('codexBackend.buildRunRequest snapshots', () => {
       developerInstructions: roleInstructions(),
       claudeTools: true,
       input: 'Check tests',
-      controlSocket: '/tmp/cc-codex-bridge/agent_1.sock',
+      controlSocket: '/tmp/cc-subagent-bridge/agent_1.sock',
       effort: 'high',
       sandbox: 'workspace-write',
       approvalPolicy: 'never',
@@ -152,6 +152,27 @@ describe('codexBackend notices and prompts', () => {
     expect(desc).toContain('Delegates a task to OpenAI Codex:')
     expect(desc).toContain("Defaults: model codex's own, effort codex's own, fast codex's own, sandbox follow-claude.")
     expect(desc).toContain('Keep at most 5 codex subagents running at once (agy subagents count separately).')
-    expect(codexBackend.fallbackPrompt()).toContain('cc-codex-bridge error: the Codex bridge did not handle this turn')
+    expect(codexBackend.fallbackPrompt()).toContain('cc-subagent-bridge error: the Codex bridge did not handle this turn')
   })
+})
+
+test('/codex reads settings and sessions in one helper call', async () => {
+  const calls: unknown[] = []
+  const result = await codexBackend.runCommand({
+    options: { codexPath: '/bin/codex', effort: 'high' },
+    cwd: '/repo',
+    args: '',
+    pluginsAfter: ['other-plugin'],
+    async runHelper(...args) {
+      calls.push(args)
+      return [
+        { type: 'config', config: { model: 'codex-config', effort: 'medium' } },
+        { type: 'threads', data: [{ id: 'thread-1', name: 'claude-subagent-build', model: 'codex-session', updatedAt: 123 }] },
+      ]
+    },
+  })
+  expect(calls).toEqual([['status', { cwd: '/repo', codexPath: '/bin/codex' }, 60_000]])
+  expect(result.text).toContain('model codex-config · effort medium')
+  expect(result.text).toContain('claude-subagent-build')
+  expect(result.text).toContain('Plugin order: other-plugin')
 })

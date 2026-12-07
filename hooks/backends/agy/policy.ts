@@ -1,8 +1,9 @@
 // Pure rules of the AGY backend: `@agy` directive, session names, and
 // ceiling-based sandbox/permission resolution.
 
+export { NAME_PREFIX, sessionName, slug } from '../shared'
+
 export const AGENT_NAME = 'agy'
-export const NAME_PREFIX = 'claude-subagent-'
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const
 
 export type Effort = (typeof EFFORTS)[number]
@@ -61,24 +62,6 @@ export function parseDirective(text: string): { directive: Directive; body: stri
   return { directive, body: text.slice(match[0].length).replace(/^\s*\n/, '') }
 }
 
-/** A session-name slug: letters (any script), digits, `-` and `_`; at most 48. */
-export function slug(text: string): string {
-  return text
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}_-]+/gu, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, 48)
-    .replace(/-$/, '')
-}
-
-/** The agy session name, always `claude-subagent-<name>`. */
-export function sessionName(name: string): string {
-  const bare = name.startsWith(NAME_PREFIX) ? name.slice(NAME_PREFIX.length) : name
-  return NAME_PREFIX + (slug(bare) || 'agent')
-}
-
 const isSet = (value: string | undefined) => value !== undefined && value !== '' && value !== 'inherit'
 
 function baselineFor(permissionMode: string | undefined): { sandbox: Sandbox; permission: Permission } {
@@ -123,20 +106,21 @@ export function resolveSettings(input: {
   directive: Directive
   agentEffort?: string
   permissionMode?: string
+  previousSettings?: Pick<AgyRunSettings, 'sandbox' | 'permission'>
 }): AgyRunSettings {
-  const { options, directive, agentEffort, permissionMode } = input
+  const { options, directive, agentEffort, permissionMode, previousSettings } = input
   const base = baselineFor(permissionMode)
   const optSandbox =
     options.agySandbox && (SANDBOX_ORDER as readonly string[]).includes(options.agySandbox)
       ? (options.agySandbox as Sandbox)
       : undefined
-  const sandbox = minOrdered(SANDBOX_ORDER, base.sandbox, optSandbox, directive.sandbox)
+  const sandbox = minOrdered(SANDBOX_ORDER, base.sandbox, optSandbox, directive.sandbox, previousSettings?.sandbox)
 
   const optApproval =
     options.agyApproval && (PERMISSION_ORDER as readonly string[]).includes(options.agyApproval)
       ? (options.agyApproval as Permission)
       : undefined
-  const permission = minOrdered(PERMISSION_ORDER, base.permission, optApproval, sandboxCap(sandbox))
+  const permission = minOrdered(PERMISSION_ORDER, base.permission, optApproval, sandboxCap(sandbox), previousSettings?.permission)
   const steerMode: SteerMode = options.agySteer === 'interrupt-and-resend' ? 'interrupt-and-resend' : 'queue'
 
   const settings: AgyRunSettings = { sandbox, permission, steerMode }
@@ -159,11 +143,10 @@ export function resolveSettings(input: {
 export function roleInstructions(): string {
   return [
     '[Subagent context]',
-    'You are running as a subagent of Claude (Claude Code), the lead agent. Claude delegated the task below to you and reads only your final message, so end with a clear, self-contained report: what you did, which files changed, how you verified it, and anything left open or assumed.',
-    'Do not spawn nested subagents, swarms or background agents unless the task explicitly asks for them.',
-    'Nobody can answer approval prompts or questions mid-task: work autonomously within the permissions you are granted, and list any action that was declined in your report.',
-    'Use your `send_message` tool (if available) to report an urgent blocker or checkpoint to Claude while you continue working; keep your complete final report in your closing reply.',
-    'Follow-up messages from Claude may arrive as later turns of this same session.',
+    'You are Claude Code’s subagent. Work autonomously within your permissions and handle Claude’s follow-ups in this session.',
+    'Do not spawn nested subagents, swarms or background agents unless explicitly asked.',
+    'For essential clarification, ask Claude via the question tool or send_message. Use send_message for urgent blockers or checkpoints.',
+    'End with a self-contained report of changes, files, verification, declined actions, and open issues or assumptions.',
     '[End of subagent context]',
   ].join('\n')
 }

@@ -13,9 +13,10 @@ export function assertNoAgentFlag(argv) {
 /** Builds the agy ACP CLI argv from resolved sandbox and permission settings. */
 export function buildAgyArgs({ sandbox, permission }) {
   const args = ['acp', '--stdio']
-  if (sandbox !== 'danger-full-access') args.push('--sandbox')
   if (sandbox === 'danger-full-access' && permission === 'never-prompt') {
     args.push('--dangerously-skip-permissions')
+  } else {
+    args.push('--sandbox')
   }
   return assertNoAgentFlag(args)
 }

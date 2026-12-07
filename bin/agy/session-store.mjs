@@ -7,7 +7,7 @@ export const DEFAULT_LOCK_OPTS = { staleMs: 30_000, maxWaitMs: 10_000 }
 
 export function defaultStorePath() {
   const stateHome = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state')
-  return path.join(stateHome, 'cc-codex-bridge', 'agy-sessions.json')
+  return path.join(stateHome, 'cc-subagent-bridge', 'agy-sessions.json')
 }
 
 export function normalizeCwd(cwd) {
@@ -105,7 +105,7 @@ export function findById(sessionId, storePath = defaultStorePath()) {
   return store.sessions.find(s => s.sessionId === sessionId)
 }
 
-export async function claimName(cwd, base, sessionId, model = null, storePath = defaultStorePath(), lockOpts) {
+export async function claimName(cwd, base, sessionId, { model, effort } = {}, storePath = defaultStorePath(), lockOpts) {
   const targetCwd = normalizeCwd(cwd)
   return withLock(storePath, lockOpts, () => {
     const store = readStore(storePath, true)
@@ -120,6 +120,7 @@ export async function claimName(cwd, base, sessionId, model = null, storePath = 
         name,
         cwd: targetCwd,
         model: model ?? store.sessions[existingIdx].model ?? null,
+        ...(effort !== undefined ? { effort } : {}),
         updatedAt: now,
       }
     } else {
@@ -128,6 +129,7 @@ export async function claimName(cwd, base, sessionId, model = null, storePath = 
         name,
         cwd: targetCwd,
         model: model ?? null,
+        ...(effort !== undefined ? { effort } : {}),
         createdAt: now,
         updatedAt: now,
       })
@@ -145,6 +147,7 @@ export async function touch(sessionId, updates = {}, storePath = defaultStorePat
     store.sessions[idx] = {
       ...store.sessions[idx],
       ...(updates.model !== undefined ? { model: updates.model } : {}),
+      ...(updates.effort !== undefined ? { effort: updates.effort } : {}),
       ...(updates.name !== undefined ? { name: updates.name } : {}),
       updatedAt: Date.now() / 1000,
     }

@@ -36,6 +36,7 @@ export type RunContext = {
   socket: string
   continuing: boolean
   threadId?: string
+  previousSettings?: unknown
   forceFresh: boolean
   agentEffort?: string
 }
@@ -66,6 +67,7 @@ export interface BackendAdapter {
   parseIntent(input: string): RunIntent
   /** Pure synchronous builder (no I/O) for easy unit testing. */
   buildRunRequest(ctx: RunContext): Record<string, unknown>
+  continuationSettings?(request: Record<string, unknown>): unknown
   threadNotice(thread: ThreadInfo, sessionName: string | undefined): string
   formatReport(final: FinalInfo, thread: ThreadInfo | undefined): string
   threadIdFromReport(report: string | undefined): string | undefined

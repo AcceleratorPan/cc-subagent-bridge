@@ -12,8 +12,10 @@ export class Runner {
   private pieces: AsyncIterator<ProcessSpawnChunk>
   ready = false
   ended = false
+  deferSteers = false
   stderr = ''
   thread: ThreadInfo | undefined
+  settings?: unknown
 
   constructor(
     private stream: ReturnType<$['process']['spawn']>,
@@ -74,11 +76,19 @@ export class Runner {
     return this.queue.splice(0)
   }
 
-  async takeMatching(match: (e: HelperEvent) => boolean, signal: AbortSignal): Promise<HelperEvent | undefined> {
+  async takeCommand(id: string, signal: AbortSignal): Promise<HelperEvent | 'waiting-for-message' | undefined> {
+    let index = 0
     for (;;) {
-      const index = this.queue.findIndex(match)
-      if (index >= 0) return this.queue.splice(index, 1)[0]
-      if (this.ended || this.queue.some(event => event.type === 'final' || event.type === 'error')) return undefined
+      let terminal = false
+      let needsMessage = false
+      for (; index < this.queue.length; index++) {
+        const event = this.queue[index]!
+        if (event.type === 'command' && event.id === id) return this.queue.splice(index, 1)[0]
+        if (event.type === 'question' || event.type === 'call') needsMessage = true
+        if (event.type === 'final' || event.type === 'error') terminal = true
+      }
+      if (this.ended || terminal) return undefined
+      if (needsMessage) return 'waiting-for-message'
       await this.pull(signal)
     }
   }
@@ -89,29 +99,30 @@ export class Runner {
 
   stop() {
     this.ended = true
-    void (this.stream as unknown as AsyncGenerator<unknown, unknown, unknown>).return(undefined)
+    return (this.stream as unknown as AsyncGenerator<unknown, unknown, unknown>).return(undefined).then(() => undefined, () => undefined)
   }
 }
 
-export async function controlSocket($: $, agentId: string): Promise<string> {
+export async function controlSocket($: $): Promise<string> {
   const runtime = (await $.env.get('XDG_RUNTIME_DIR')) || '/tmp'
-  return `${runtime}/${$.plugin.name}/${agentId}.sock`
+  // A finished helper can still be unlinking its socket as the next helper starts.
+  const name = crypto.randomUUID().slice(0, 18)
+  return `${runtime}/${$.plugin.name}/${name}.sock`
 }
 
 export function helperArgv($: $, adapter: Pick<BackendAdapter, 'helperPath'>): string[] {
   return ['node', `${$.plugin.root}/${adapter.helperPath}`]
 }
 
-export async function post($: $, socket: string, route: string, body: unknown): Promise<number> {
+export async function post($: $, socket: string, route: string, body: unknown) {
   try {
-    const sent = await $.http.fetch(`http://bridge${route}`, {
+    return await $.http.fetch(`http://bridge${route}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
       socketPath: socket,
     })
-    return sent.status
   } catch {
-    return 0
+    return { status: 0, text: '' }
   }
 }

@@ -1,3 +1,5 @@
+import { sessionUsage } from '../shared'
+
 export type ThreadEvent = {
   threadId: string
   name: string | null
@@ -21,21 +23,16 @@ export type FinalEvent = {
   lastUsage: Usage | null
 }
 
-const tokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n))
-
 /** One line naming the codex session, so Claude can find it again or read its rollout. */
 export function threadLine(thread: ThreadEvent, usage: Usage | null): string {
   const parts = [`codex session ${thread.name ?? '(unnamed)'}`, `thread ${thread.threadId}`]
-  parts.push([thread.model, thread.effort].filter(Boolean).join('/'))
+  const modelEffort = [thread.model, thread.effort].filter(Boolean).join('/')
+  if (modelEffort) parts.push(modelEffort)
   if (thread.serviceTier === 'priority') parts.push('fast')
   if (thread.sandbox) parts.push(`sandbox ${thread.sandbox}`)
-  if (usage) {
-    parts.push(
-      `session tokens ${tokens(usage.inputTokens)} in (${tokens(usage.cachedInputTokens)} cached) / ${tokens(usage.outputTokens)} out`,
-    )
-  }
+  if (usage) parts.push(sessionUsage(usage))
   if (thread.path) parts.push(`rollout ${thread.path}`)
-  return `[cc-codex-bridge] ${parts.join(' · ')}`
+  return `[cc-subagent-bridge] ${parts.join(' · ')}`
 }
 
 export function formatReport(final: FinalEvent, thread: ThreadEvent | undefined): string {
@@ -47,7 +44,8 @@ export function formatReport(final: FinalEvent, thread: ThreadEvent | undefined)
   return thread ? `${report}\n\n${threadLine(thread, final.usage)}` : report
 }
 
-/** The thread id a report's `[cc-codex-bridge]` line names, for a run that lost its state. */
+/** The thread id a report's `[cc-subagent-bridge]` (or legacy `[cc-codex-bridge]`) line names, for a run that lost its state. */
 export function threadIdFromReport(report: string | undefined): string | undefined {
-  return report?.match(/\[cc-codex-bridge\][^\n]*\bthread ([0-9a-f-]{36})/)?.[1]
+  const footers = (report ?? '').matchAll(/\[(?:cc-subagent-bridge|cc-codex-bridge)\][^\n]*\bthread ([0-9a-f-]{36})/g)
+  return [...footers].at(-1)?.[1]
 }

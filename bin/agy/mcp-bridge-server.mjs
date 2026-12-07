@@ -4,23 +4,7 @@
 
 import http from 'node:http'
 import { createInterface } from 'node:readline'
-
-const SEND_MESSAGE_TOOL = {
-  name: 'send_message',
-  description:
-    'Send a message to Claude, the lead agent that delegated your task (to: "main", the default), or to another agent of the same Claude Code session by its name or id. ' +
-    'Use it to report progress, raise a blocker or ask a question while you keep working; answers arrive as new messages in this conversation. Your final message is still your report.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      to: { type: 'string', description: 'Recipient: "main" for Claude, or another agent\'s name or id.' },
-      message: { type: 'string', description: 'Plain text; make the first line a self-contained sentence.' },
-      summary: { type: 'string', description: 'A 5-10 word label for the message.' },
-    },
-    required: ['message'],
-    additionalProperties: false,
-  },
-}
+import { SEND_MESSAGE_TOOL } from '../bridge-tools.mjs'
 
 function parseSocketArg(argv) {
   const idx = argv.indexOf('--socket')
@@ -43,6 +27,8 @@ function postSocket(socketPath, route, payload, timeoutMs = 120_000) {
       },
       res => {
         let body = ''
+        res.setEncoding('utf8')
+        res.once('error', reject)
         res.on('data', chunk => {
           body += chunk
         })
@@ -138,7 +124,7 @@ rl.on('line', async line => {
           jsonrpc: '2.0',
           id,
           result: {
-            content: [{ type: 'text', text: `cc-codex-bridge error: ${err.message}` }],
+            content: [{ type: 'text', text: `cc-subagent-bridge error: ${err.message}` }],
             isError: true,
           },
         })

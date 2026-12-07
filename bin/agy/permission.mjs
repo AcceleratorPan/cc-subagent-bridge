@@ -4,6 +4,8 @@ import path from 'node:path'
 const READ_KINDS = new Set(['read', 'search', 'think', 'fetch'])
 const WRITE_KINDS = new Set(['edit', 'delete', 'move'])
 const SEND_MESSAGE_NAME = /(?:^|[:/._\-\s])send_message$/i
+const PATH_FIELDS = ['Path', 'path', 'file_path', 'TargetFile', 'Destination', 'NewPath', 'newPath']
+const PERMISSION_INPUT_FIELDS = [...PATH_FIELDS, 'tool', 'name']
 
 /** Matches our local `cc-bridge` MCP `send_message` tool call while rejecting shell/edit spoofing. */
 export function isBridgeSendMessage(toolCall) {
@@ -15,16 +17,23 @@ export function isBridgeSendMessage(toolCall) {
 }
 
 function resolveNearestRealPath(targetPath, cwd) {
-  const abs = path.isAbsolute(targetPath) ? path.resolve(targetPath) : path.resolve(cwd, targetPath)
   const missing = []
-  let probe = abs
+  const absolute = path.isAbsolute(targetPath) ? targetPath : `${cwd}/${targetPath}`
+  let probe = absolute.replace(/\/+$/, '') || '/'
   for (;;) {
     try {
-      const real = fs.realpathSync(probe)
+      const real = fs.realpathSync.native(probe)
       return missing.length ? path.join(real, ...missing.reverse()) : real
-    } catch {
+    } catch (err) {
+      if (err.code !== 'ENOENT') return
+      // An existing entry that cannot resolve may be a dangling symlink.
+      try {
+        if (fs.lstatSync(probe, { throwIfNoEntry: false })) return
+      } catch {
+        return
+      }
       const parent = path.dirname(probe)
-      if (parent === probe) return abs
+      if (parent === probe) return
       missing.push(path.basename(probe))
       probe = parent
     }
@@ -33,10 +42,12 @@ function resolveNearestRealPath(targetPath, cwd) {
 
 export function isInsideCwd(targetPath, cwd) {
   if (!targetPath || typeof targetPath !== 'string') return false
-  const realCwd = resolveNearestRealPath(cwd, cwd)
-  const realTarget = resolveNearestRealPath(targetPath, cwd)
+  const realCwd = resolveNearestRealPath(cwd, process.cwd())
+  if (!realCwd) return false
+  const realTarget = resolveNearestRealPath(targetPath, realCwd)
+  if (!realTarget) return false
   const rel = path.relative(realCwd, realTarget)
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)
 }
 
 function extractPaths(toolCall) {
@@ -51,10 +62,23 @@ function extractPaths(toolCall) {
     }
   }
   const raw = toolCall?.rawInput ?? {}
-  for (const key of ['Path', 'path', 'file_path', 'TargetFile', 'Destination', 'NewPath', 'newPath']) {
+  for (const key of PATH_FIELDS) {
     if (typeof raw[key] === 'string' && raw[key]) paths.push(raw[key])
   }
   return [...new Set(paths)]
+}
+
+/** The tool fields that late permission requests may still need after a tool settles. */
+export function permissionContext(toolCall) {
+  const { toolCallId, kind, name, title, rawInput, content, locations } = toolCall
+  return {
+    toolCallId, kind, name, title,
+    rawInput: Object.fromEntries(
+      PERMISSION_INPUT_FIELDS.flatMap(key => typeof rawInput?.[key] === 'string' ? [[key, rawInput[key]]] : []),
+    ),
+    content: content.flatMap(item => item?.type === 'diff' ? [{ type: 'diff', path: item.path, newPath: item.newPath }] : []),
+    locations: locations.map(loc => ({ path: loc?.path })),
+  }
 }
 
 function shouldAllow(policy, toolCall, cwd) {

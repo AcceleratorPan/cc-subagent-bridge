@@ -18,12 +18,16 @@ describe('reports', () => {
   }
   const usage = { inputTokens: 41410, cachedInputTokens: 20480, outputTokens: 53, reasoningOutputTokens: 0 }
 
-  test('carry a line naming the codex session', () => {
+  test('carry a line naming the codex session and accept legacy tag on resume', () => {
     const report = formatReport({ status: 'completed', text: 'All done.', error: null, usage, lastUsage: null }, thread)
     expect(report).toContain('All done.')
-    expect(report).toContain('[cc-codex-bridge] codex session claude-subagent-auth-fix')
+    expect(report).toContain('[cc-subagent-bridge] codex session claude-subagent-auth-fix')
     expect(report).toContain('gpt-6-astra/high · fast')
     expect(threadIdFromReport(report)).toBe(thread.threadId)
+    const legacy = `Done.\n\n[cc-codex-bridge] codex session claude-subagent-legacy · thread ${thread.threadId} · gpt-6-astra/high`
+    expect(threadIdFromReport(legacy)).toBe(thread.threadId)
+    const oldId = '01900000-0000-7000-8000-000000000002'
+    expect(threadIdFromReport(`${legacy.replace(thread.threadId, oldId)}\n\n---\n\n${report}`)).toBe(thread.threadId)
   })
 
   test('say when the turn failed or was interrupted', () => {
@@ -54,10 +58,10 @@ describe('codex verbatim compatibility', () => {
     expect(calls.map(c => c.answer)).toEqual(Array.from({ length: 3 }, () => ({ deny: "codex's patch declined" })))
   })
 
-  test('order helpers work for cc-codex-bridge', () => {
-    const enabled = { 'cc-codex-bridge@cc-codex-bridge': true, 'agent-radar@claude-code-mods': true }
-    expect(pluginsAfter(enabled, 'cc-codex-bridge')).toEqual(['agent-radar@claude-code-mods'])
-    const moved = JSON.parse(movedLast(JSON.stringify({ enabledPlugins: enabled }), 'cc-codex-bridge')!)
-    expect(Object.keys(moved.enabledPlugins)).toEqual(['agent-radar@claude-code-mods', 'cc-codex-bridge@cc-codex-bridge'])
+  test('order helpers work for cc-subagent-bridge', () => {
+    const enabled = { 'cc-subagent-bridge@cc-subagent-bridge': true, 'agent-radar@claude-code-mods': true }
+    expect(pluginsAfter(enabled, 'cc-subagent-bridge')).toEqual(['agent-radar@claude-code-mods'])
+    const moved = JSON.parse(movedLast(JSON.stringify({ enabledPlugins: enabled }), 'cc-subagent-bridge')!)
+    expect(Object.keys(moved.enabledPlugins)).toEqual(['agent-radar@claude-code-mods', 'cc-subagent-bridge@cc-subagent-bridge'])
   })
 })

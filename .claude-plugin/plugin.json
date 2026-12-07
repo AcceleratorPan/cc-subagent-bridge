@@ -1,10 +1,10 @@
 {
-  "name": "cc-codex-bridge",
+  "name": "cc-subagent-bridge",
   "version": "0.4.0",
   "description": "Use OpenAI Codex and Google Antigravity (agy) as Claude Code subagents through the native Agent, SendMessage, ListAgents and TaskStop tools.",
-  "author": { "name": "Jiale Lin", "url": "https://github.com/jialelin2007" },
-  "homepage": "https://github.com/jialelin2007/cc-codex-bridge",
-  "repository": "https://github.com/jialelin2007/cc-codex-bridge",
+  "author": { "name": "AcceleratorPan", "url": "https://github.com/AcceleratorPan" },
+  "homepage": "https://github.com/AcceleratorPan/cc-subagent-bridge",
+  "repository": "https://github.com/AcceleratorPan/cc-subagent-bridge",
   "license": "MIT",
   "keywords": ["codex", "openai", "agy", "antigravity", "gemini", "acp", "subagent", "agents", "claude-code", "mod"],
   "userConfig": {

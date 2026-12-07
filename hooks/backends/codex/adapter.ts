@@ -1,4 +1,5 @@
 import type { BackendAdapter, CommandContext, FinalInfo, RunContext, RunIntent, ThreadInfo } from '../../core/types'
+import { runFields } from '../shared'
 import {
   AGENT_NAME,
   type Directive,
@@ -8,7 +9,6 @@ import {
   resolveSettings,
   roleInstructions,
   sessionName,
-  slug,
 } from './policy'
 import {
   type FinalEvent,
@@ -18,8 +18,8 @@ import {
 } from './report'
 
 const FALLBACK_PROMPT =
-  'You stand in for an OpenAI Codex agent served by the cc-codex-bridge plugin, which failed to take over this turn. ' +
-  'Call no tool. Your whole report is: "cc-codex-bridge error: the Codex bridge did not handle this turn; check that the plugin is loaded and that node and codex are on PATH."'
+  'You stand in for an OpenAI Codex agent served by the cc-subagent-bridge plugin, which failed to take over this turn. ' +
+  'Call no tool. Your whole report is: "cc-subagent-bridge error: the Codex bridge did not handle this turn; check that the plugin is loaded and that node and codex are on PATH."'
 
 function describeAgent(rawOptions: Record<string, unknown>): string {
   const options = rawOptions as Options
@@ -27,6 +27,7 @@ function describeAgent(rawOptions: Record<string, unknown>): string {
   return [
     'Delegates a task to OpenAI Codex: a separate coding agent working in this same project directory with its own sandbox and context, which returns one self-contained report.',
     'Use it as any subagent: give a complete brief; SendMessage reaches the running codex turn at once, or continues the session once it finished; TaskStop interrupts it; it can SendMessage you too.',
+    'Run tasks likely to need clarification in the background.',
     'Optional first line of the prompt: `@codex model=<codex model> name=<name> effort=<low|medium|high|xhigh|max|ultra> fast=<on|off> sandbox=<read-only|workspace-write> new`, each key optional.',
     `The codex session is named ${NAME_PREFIX}<name> (from \`name\`, else from the description); a \`name\` that already exists in this project resumes that codex session with its context, and \`new\` starts a fresh one.`,
     "The Agent tool's `effort` sets codex's reasoning effort; its `model` is ignored.",
@@ -41,12 +42,12 @@ export const codexBackend: BackendAdapter = {
   label: 'codex',
   helperPath: 'bin/codex-agent.mjs',
   callPrefix: 'toolu_codexbridge_',
-  reportTag: '[cc-codex-bridge]',
+  reportTag: '[cc-subagent-bridge]',
   agentTools: ['Bash', 'Edit', 'Write', 'SendMessage'],
   outboundTools: { send_message: 'SendMessage' },
   command: {
     name: 'codex',
-    description: 'cc-codex-bridge: codex subagent sessions of this project, the settings in force; `order` puts the bridge last',
+    description: 'cc-subagent-bridge: codex subagent sessions of this project, the settings in force; `order` puts the bridge last',
     argumentHint: '[order]',
   },
 
@@ -72,20 +73,11 @@ export const codexBackend: BackendAdapter = {
       agentEffort: ctx.agentEffort,
       permissionMode: ctx.facts.permissionMode,
     })
-    const name = sessionName(directive.name ?? (slug(ctx.facts.description || ctx.description) || ctx.agentId))
     return {
-      op: 'run',
+      ...runFields(ctx),
       codexPath: options.codexPath || 'codex',
-      cwd: ctx.cwd,
       threadId: ctx.continuing ? ctx.threadId : undefined,
-      name: ctx.continuing ? undefined : name,
-      // An explicit name resumes the codex session that holds it; a name made
-      // from the description only labels a new one.
-      reuseName: !ctx.continuing && directive.name !== undefined && !directive.fresh && !ctx.forceFresh,
       developerInstructions: roleInstructions(),
-      claudeTools: true,
-      input: ctx.intent.body.trim() || ctx.rawInput,
-      controlSocket: ctx.socket,
       ...settings,
     }
   },
@@ -109,16 +101,14 @@ export const codexBackend: BackendAdapter = {
 
   async runCommand(ctx: CommandContext): Promise<{ text: string }> {
     const options = ctx.options as Options
-    const ask = async (op: string) => {
-      const events = await ctx.runHelper(op, { cwd: ctx.cwd, codexPath: options.codexPath || 'codex' }, 60_000)
-      return events[0]
-    }
-    const [config, listed] = await Promise.all([ask('config'), ask('list')])
+    const events = await ctx.runHelper('status', { cwd: ctx.cwd, codexPath: options.codexPath || 'codex' }, 60_000)
+    const config = events.find(e => e.type === 'config')
+    const listed = events.find(e => e.type === 'threads')
     const c = (config?.config ?? {}) as Record<string, string | null>
     const threads = (listed?.data ?? []) as { id: string; name: string; model: string | null; updatedAt: number }[]
     const option = (key: keyof Options, fallback = 'inherit') => options[key] || fallback
     const lines = [
-      'cc-codex-bridge settings (/config):',
+      'cc-subagent-bridge settings (/config):',
       `  model ${option('model')} · effort ${option('effort')} · fast ${option('fast')} · sandbox ${option('sandbox', 'follow-claude')} · approval ${option('approval', 'follow-claude')}`,
       "codex's own config (what `inherit` means here):",
       `  model ${c.model ?? '?'} · effort ${c.effort ?? '?'} · service tier ${c.serviceTier ?? 'default'} · sandbox ${c.sandbox ?? '?'} · approval ${c.approvalPolicy ?? '?'}`,
@@ -128,8 +118,8 @@ export const codexBackend: BackendAdapter = {
         : ['  (none yet)']),
       'Open one in Codex: codex resume <name>',
       ctx.pluginsAfter.length === 0
-        ? 'Plugin order: cc-codex-bridge comes last, so every mod sees codex tool calls.'
-        : `Plugin order: ${ctx.pluginsAfter.join(', ')} come after cc-codex-bridge and see no codex tool calls; /codex order moves it last.`,
+        ? 'Plugin order: cc-subagent-bridge comes last, so every mod sees codex tool calls.'
+        : `Plugin order: ${ctx.pluginsAfter.join(', ')} come after cc-subagent-bridge and see no codex tool calls; /codex order moves it last.`,
     ]
     return { text: lines.join('\n') }
   },

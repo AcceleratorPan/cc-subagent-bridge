@@ -1,14 +1,14 @@
-# cc-codex-bridge
+# cc-subagent-bridge
 
-[![CI](https://github.com/jialelin2007/cc-codex-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/jialelin2007/cc-codex-bridge/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/github/package-json/v/jialelin2007/cc-codex-bridge?filename=.claude-plugin%2Fplugin.json&label=version)](.claude-plugin/plugin.json)
+[![CI](https://github.com/AcceleratorPan/cc-subagent-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/AcceleratorPan/cc-subagent-bridge/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/github/package-json/v/AcceleratorPan/cc-subagent-bridge?filename=.claude-plugin%2Fplugin.json&label=version)](.claude-plugin/plugin.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 English | [简体中文](README.zh-CN.md)
 
 A [Claude Code](https://docs.anthropic.com/en/docs/claude-code) plugin that lets Claude use [OpenAI Codex](https://github.com/openai/codex) and Google Antigravity (`agy`) the way it uses its own subagents, with Claude leading the work.
 
-It adds no new tools for the model. The codex and agy subagents are ordinary agent types (`cc-codex-bridge:codex` and `cc-codex-bridge:agy`):
+It adds no new tools for the model. The codex and agy subagents are ordinary agent types (`cc-subagent-bridge:codex` and `cc-subagent-bridge:agy`):
 
 - Claude starts either backend with the native **Agent** tool.
 - **SendMessage** talks both ways:
@@ -38,8 +38,8 @@ Each backend works with its own model and account, so Claude only writes the bri
 ## Requirements
 
 - **Claude Code 2.1.303 or later.** The plugin is a mod built on function hooks, an API that is still in early access.
-- **Codex CLI 0.163 or later**, signed in (`codex login`), if you use `cc-codex-bridge:codex`. The plugin drives `codex app-server`.
-- **Google Antigravity CLI (`agy`) 1.5 or later**, signed in (`agy login`), if you use `cc-codex-bridge:agy`. The plugin drives `agy acp --stdio` (standard 1x tier, no custom `--agent` profiles).
+- **Codex CLI 0.163 or later**, signed in (`codex login`), if you use `cc-subagent-bridge:codex`. The plugin drives `codex app-server`.
+- **Google Antigravity CLI (`agy`) 1.5 or later**, signed in (`agy login`), if you use `cc-subagent-bridge:agy`. The plugin drives `agy acp --stdio` (standard 1x tier, no custom `--agent` profiles).
 - **Node.js 18 or later** on `PATH`, to run the helpers that talk to `codex app-server` and `agy acp`.
 - **Linux or macOS.** The plugin is developed and tested on Linux and macOS. Windows is untested: the helpers take messages on a Unix socket.
 
@@ -48,14 +48,14 @@ Each backend works with its own model and account, so Claude only writes the bri
 In Claude Code:
 
 ```
-/plugin marketplace add jialelin2007/cc-codex-bridge
-/plugin install cc-codex-bridge@cc-codex-bridge
+/plugin marketplace add AcceleratorPan/cc-subagent-bridge
+/plugin install cc-subagent-bridge@cc-subagent-bridge
 ```
 
 Or from a shell, in one step:
 
 ```sh
-claude plugin install cc-codex-bridge --marketplace jialelin2007/cc-codex-bridge
+claude plugin install cc-subagent-bridge --marketplace AcceleratorPan/cc-subagent-bridge
 ```
 
 Start a new Claude Code session afterwards so the hooks load. The plugin's settings page opens once on install; every setting can stay at its default (see [Configuration](#configuration)).
@@ -63,19 +63,19 @@ Start a new Claude Code session afterwards so the hooks load. The plugin's setti
 To update or remove it:
 
 ```sh
-claude plugin update cc-codex-bridge@cc-codex-bridge
-claude plugin uninstall cc-codex-bridge@cc-codex-bridge
+claude plugin update cc-subagent-bridge@cc-subagent-bridge
+claude plugin uninstall cc-subagent-bridge@cc-subagent-bridge
 ```
 
-### Upgrading from 0.2.x
+### Upgrading from 0.2.x / 0.3.x
 
-Version 0.3.0 renamed the repository, the marketplace and the plugin from `claude-codex-bridge` / `codex-bridge` to `cc-codex-bridge`, so the agent type is now `cc-codex-bridge:codex`. An update does not carry the old install over. Reinstall under the new name, then set your options again in `/config` (they are stored per plugin name):
+Version 0.3.0 renamed the plugin from `codex-bridge` to `cc-codex-bridge`, and 0.4.0 renamed the marketplace and plugin from `cc-codex-bridge` to `cc-subagent-bridge` (covering both `cc-subagent-bridge:codex` and `cc-subagent-bridge:agy`, with unified `[cc-subagent-bridge]` report footers). An update does not carry an old plugin name over. Reinstall under the new name, then set your options again in `/config` (they are stored per plugin name):
 
 ```sh
-claude plugin uninstall codex-bridge@claude-codex-bridge
-claude plugin marketplace remove claude-codex-bridge
-claude plugin marketplace add jialelin2007/cc-codex-bridge
-claude plugin install cc-codex-bridge@cc-codex-bridge
+claude plugin uninstall cc-codex-bridge@cc-codex-bridge   # or codex-bridge@claude-codex-bridge
+claude plugin marketplace remove cc-codex-bridge
+claude plugin marketplace add AcceleratorPan/cc-subagent-bridge
+claude plugin install cc-subagent-bridge@cc-subagent-bridge
 ```
 
 Codex sessions are not affected: `name=` still resumes an existing `claude-subagent-<name>` session. Agents started before the switch cannot be continued with SendMessage afterwards.
@@ -90,7 +90,7 @@ Claude then calls:
 
 ```js
 Agent({
-  subagent_type: "cc-codex-bridge:codex",
+  subagent_type: "cc-subagent-bridge:codex",
   description: "Fix failing api tests",
   prompt: "Find out why `npm test` fails in packages/api and fix it. …"
 })
@@ -99,7 +99,7 @@ Agent({
 To have Claude delegate to codex on its own, add a line like this to your `CLAUDE.md`:
 
 ```
-Actively use codex subagents (cc-codex-bridge:codex) for self-contained tasks to save Claude usage.
+Actively use codex subagents (cc-subagent-bridge:codex) for self-contained tasks to save Claude usage.
 ```
 
 Run `/codex` to see this project's codex sessions and settings, or `/agy` to see this project's agy sessions, settings and quota (`agy usage`).
@@ -108,7 +108,7 @@ Or ask for an Antigravity (`agy`) subagent:
 
 ```js
 Agent({
-  subagent_type: "cc-codex-bridge:agy",
+  subagent_type: "cc-subagent-bridge:agy",
   description: "Audit auth middleware",
   effort: "high",
   prompt: "@agy model=gemini-4-carbon-low name=auth-audit sandbox=read-only\nReview …"
@@ -119,7 +119,7 @@ Agent({
 
 ```js
 Agent({
-  subagent_type: "cc-codex-bridge:codex",
+  subagent_type: "cc-subagent-bridge:codex",
   description: "Fix the login timeout",
   effort: "high",                      // optional: codex's reasoning effort
   prompt: "@codex model=gpt-6-astra name=auth-timeout\nFix …"
@@ -146,19 +146,20 @@ The Agent tool's `model` parameter only takes Claude model aliases and has no ef
 ### Sessions, messages and interrupts
 
 - Codex works in the same directory as Claude. With `isolation: "worktree"`, it works in that worktree.
-- From launch until the report is delivered, `SendMessage({to: <agentId>, message})` goes straight to codex:
+- From launch until the report is delivered, an ordinary `SendMessage({to: <agentId>, message})` goes straight to codex:
   - while codex is running, it is injected into the turn at once (`turn/steer`);
   - while codex is still starting, it joins the first turn's input;
   - if codex has just finished but the report is not delivered yet, codex runs another turn in the same session and both reports are delivered together.
 - A message sent after the subagent finished starts a new turn in the same codex thread.
 - Codex has a `send_message` tool. When codex calls it, the plugin makes a real `SendMessage` from the subagent (to `main` by default, or to another agent) and hands the result back to codex.
+- **Questions during a turn.** Run tasks that may need clarification in the background so Claude can respond. The bridge forwards Codex `requestUserInput` questions to the main Claude conversation. Claude answers from context or asks you when needed. Its reply to the subagent starts with `@bridge-answer <questionId>` on its own line, followed by the requested JSON answer or `null` to decline. The reply resolves the question in the same turn.
 - `TaskStop` interrupts the running codex turn (`turn/interrupt`).
-- The report ends with a line `[cc-codex-bridge] codex session … · thread … · rollout …`, which Claude can use to read codex's full rollout.
+- The report ends with a line `[cc-subagent-bridge] codex session … · thread … · rollout …`, which Claude can use to read codex's full rollout.
 - `/codex` lists this project's `claude-subagent-*` sessions. Open any of them in Codex with `codex resume claude-subagent-<name>`.
 
 ### The `@agy` directive
 
-For `cc-codex-bridge:agy`, the first line of the prompt may be an `@agy` directive. Every key is optional, and the plugin strips the line before agy sees the prompt.
+For `cc-subagent-bridge:agy`, the first line of the prompt may be an `@agy` directive. Every key is optional, and the plugin strips the line before agy sees the prompt.
 
 | Key | Meaning |
 |---|---|
@@ -170,12 +171,13 @@ For `cc-codex-bridge:agy`, the first line of the prompt may be an `@agy` directi
 
 ### AGY sessions, messages and interrupts
 
-- AGY works in Claude's cwd (or the `worktree` when `isolation: "worktree"` is used). Local sessions are indexed in `${XDG_STATE_HOME:-~/.local/state}/cc-codex-bridge/agy-sessions.json` (keyed per realpath cwd, `0600`).
+- AGY works in Claude's cwd (or the `worktree` when `isolation: "worktree"` is used). Local sessions are indexed in `${XDG_STATE_HOME:-~/.local/state}/cc-subagent-bridge/agy-sessions.json` (keyed per realpath cwd, `0600`).
 - **While running (`agySteer`)**:
-  - `queue` (default): AGY ACP has no in-flight message injection, so `SendMessage` queued mid-turn starts as a follow-up turn in the same session right after the active turn finishes, and both turns are merged with `---` into one report.
+  - `queue` (default): ordinary `SendMessage` messages received mid-turn run as a follow-up turn in the same session right after the active turn finishes, and both turns are merged with `---` into one report.
   - `interrupt-and-resend`: cancels the active ACP turn (`session/cancel`) and resends the original prompt combined with your new instructions in the same session.
 - **After finishing**: `SendMessage({to: <agentId>, message})` resumes the ACP session (`session/resume` or `session/load`, suppressing historical replay events in transcripts).
 - **AGY → Claude `SendMessage`**: `bin/agy/mcp-bridge-server.mjs` attaches via ACP `mcpServers` and exposes only `send_message`, forwarding subagent pings back to Claude.
+- **Questions during a turn.** AGY's ACP form questions go to the main Claude conversation using the same reply format as Codex. A reply resolves the waiting form even when `agySteer` is set to `queue`.
 - **`TaskStop`**: sends `session/cancel` and shuts down `agy acp` cleanly.
 - **Quota / Auth halts**: on 429/rate-limit or unauthenticated errors (`Authentication required`), AGY halts immediately without retrying or calling ACP `authenticate` and drops any queued pending messages.
 - **`/agy` & `/agy order`**: lists `agy*` settings, project `claude-subagent-*` sessions, live `agy usage` quota (degrading to `usage unavailable` on failure), and plugin order. Keep at most **5 concurrent agy subagents** running at once (codex subagents count separately).
@@ -204,7 +206,7 @@ Precedence: `@codex` directive > the Agent tool's `effort` > plugin settings > `
 | `auto` | workspace-write | on-request, decided by codex auto-review |
 | `bypassPermissions` | danger-full-access | never |
 
-Nobody can answer codex's approval prompts or questions while it runs as a subagent, so the plugin declines them all. That is why approvals can only be `never` or `auto-review`.
+The bridge applies the configured approval policy. It declines approval requests that reach the helper.
 
 #### AGY settings (conservative ceiling semantics)
 
@@ -221,16 +223,16 @@ Unlike Codex's fixed values, `agySandbox` and `agyApproval` are **upper bounds (
 
 ### 1x billing tier guardrails (AGY)
 
-- `bin/agy-agent.mjs` invokes `agy acp --stdio [--sandbox]` exclusively through `bin/agy/args.mjs#buildAgyArgs` and asserts that `--agent` / `-agent` flags are never passed.
+- `bin/agy-agent.mjs` builds the `agy acp --stdio` invocation through `bin/agy/args.mjs#buildAgyArgs` and asserts that `--agent` / `-agent` flags are never passed.
 - No `.agents/agents/*.md` profiles or headless background swarms are created.
 - ACP `authenticate` is never called; authentication and 429/quota errors set `halt: true` with zero automatic retries.
 
 ## Using it with other mods (plugin order)
 
-Plugin hooks nest in the order of `enabledPlugins` in `settings.json`, earlier ones outside. cc-codex-bridge answers the mirrored tool calls itself, so only mods listed **before** it see them. Monitoring mods such as agent-radar or mission-control need to come first, so cc-codex-bridge should come last:
+Plugin hooks nest in the order of `enabledPlugins` in `settings.json`, earlier ones outside. cc-subagent-bridge answers the mirrored tool calls itself, so only mods listed **before** it see them. Monitoring mods such as agent-radar or mission-control need to come first, so cc-subagent-bridge should come last:
 
-- The last line of `/codex` tells you the current order and which plugins come after cc-codex-bridge.
-- `/codex order` moves cc-codex-bridge to the end of `enabledPlugins` in `~/.claude/settings.json`. Restart Claude Code to apply it, and run it again after installing new mods.
+- The last line of `/codex` (or `/agy`) tells you the current order and which plugins come after cc-subagent-bridge.
+- `/codex order` (or `/agy order`) moves cc-subagent-bridge to the end of `enabledPlugins` in `~/.claude/settings.json`. Restart Claude Code to apply it, and run it again after installing new mods.
 
 With the right order, those mods see a codex subagent the same as a native one: its start and end, every tool call, the command running now, each command's result and duration, and the files it changed.
 
@@ -238,12 +240,12 @@ With the right order, those mods see a codex subagent the same as a native one: 
 
 ```
 Claude
-  │ Agent(subagent_type: "cc-codex-bridge:codex" | "cc-codex-bridge:agy")
+  │ Agent(subagent_type: "cc-subagent-bridge:codex" | "cc-subagent-bridge:agy")
   ▼
 native subagent loop
   │ each model request (turn.step)
   ▼
-cc-codex-bridge hook: answers it, nothing is sent to Claude's model
+cc-subagent-bridge hook: answers it, nothing is sent to Claude's model
   ├──▶ node bin/codex-agent.mjs ──▶ codex app-server (JSON-RPC)
   │      turn/start · turn/steer · turn/interrupt · send_message tool
   └──▶ node bin/agy-agent.mjs   ──▶ agy acp --stdio (ACP JSON-RPC) + local MCP server
@@ -251,7 +253,7 @@ cc-codex-bridge hook: answers it, nothing is sent to Claude's model
          mcpServers (send_message) ──► the subagent's SendMessage
 ```
 
-- The plugin is a Claude Code mod (a function-hook plugin). It registers the agent type `cc-codex-bridge:codex` and uses a `turn.step` hook to answer every model request of that subagent with codex instead.
+- The plugin is a Claude Code mod (a function-hook plugin). It registers the agent types `cc-subagent-bridge:codex` and `cc-subagent-bridge:agy` and uses a `turn.step` hook to answer every model request of those subagents with codex or agy instead.
 - **The work shows like a native subagent's.** Each command codex runs appears as a `Bash` call. It shows up when the command starts and gets its output when it ends, so you can see what a long command is doing. Failed commands show as errors (`Exit code N` plus output), as with native Bash.
   - File changes appear as `Edit` with a diff, and new files as `Write`. Deletes and moves appear as `Bash` with the paths.
   - Codex's progress notes appear as the subagent's text.
@@ -276,19 +278,20 @@ Read this before running codex with broad permissions:
 
 - **Codex acts outside Claude's permission system.** Codex works with its own tools: shell, apply_patch, and its own MCP servers and skills. Claude's permission rules and hooks such as PreToolUse do not apply to these actions. Only codex's sandbox and approval settings limit them.
 - **The sandbox follows Claude by default.** With the default `follow-claude`, `bypassPermissions` mode gives codex `danger-full-access`. Set **Codex sandbox** to `workspace-write` or `read-only` to cap it whatever Claude's mode is. A `@codex sandbox=` directive can only tighten the cap.
-- **The mirrored tool calls are records, not actions.** The Bash / Edit / Write calls in the transcript already ran in codex, so allow or deny rules on them do not stop anything.
+- **The mirrored tool calls are records, not actions.** The Bash / Edit / Write calls in the transcript already ran in codex or agy, so allow or deny rules on them do not stop anything.
+- **AGY applies the bridge policy to each ACP permission request.** The bridge enables the terminal sandbox for `read-only` and `workspace-auto`, including when `agyApproval` narrows `bypassPermissions`. Read-only tasks start only after AGY accepts the switch to ACP `plan` mode.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Known limitations
 
-- The only Claude capability codex can use is `send_message`, which maps to a native subagent's SendMessage. Native subagents have no ListAgents either.
+- Codex's `send_message` calls and `requestUserInput` questions reach Claude through the native subagent's `SendMessage`.
 - Codex's web searches, MCP calls and plan updates have no matching Claude tool, so they appear as one line of text.
 - `isolation: "remote"` does not work: remote sessions do not load local plugins.
 - When a codex turn itself fails (for example out of quota, or a model error), the report says why, but monitoring mods show the subagent as finished rather than failed. The mod API has no way yet to end a subagent with an error.
 - Codex reads and searches files through the shell. Those show as `Bash`, not `Read` or `Grep`, so monitoring mods list only the files codex changed.
-- Both the mod API, `codex app-server`, and `agy acp` are still evolving. If something breaks after upgrading, run `claude plugin validate .` and the tests first, then [open an issue](https://github.com/jialelin2007/cc-codex-bridge/issues/new/choose).
-- **AGY user settings bypasses**: if `~/.gemini/antigravity-cli/settings.json` has `dangerouslySkipPermissions: true` or broad command/tool allowlists, `agy` executes workspace actions internally without asking `session/request_permission` (except ACP `mode='plan'`, which AGY still enforces).
+- Both the mod API, `codex app-server`, and `agy acp` are still evolving. If something breaks after upgrading, run `claude plugin validate .` and the tests first, then [open an issue](https://github.com/AcceleratorPan/cc-subagent-bridge/issues/new/choose).
+- **AGY sandbox scope.** The terminal sandbox constrains shell commands on supported hosts. AGY's local permission rules still apply. An automatically allowed file operation may skip ACP approval, so the bridge's `workspace-auto` path check only covers requests AGY sends. [Antigravity ACP permissions](https://antigravity.google/docs/ide/extensions/acp/#permissions)
 - **Cross-process AGY resume**: two separate Claude Code processes resuming the same `@agy name=` concurrently will both drive the same ACP session ID (matching Codex's current behavior).
 - **Plain-text AGY quota errors**: if a model returns rate-limit text as normal output instead of an ACP RPC error, `halt` cannot trigger programmatically; the agent description still instructs Claude not to retry quota failures.
 - **Billing tier observability**: billing multiplier cannot be measured directly inside hooks; 1x compliance is enforced by argv assertions, zero `.agents/agents` writes, and periodic `agy usage` checks.
@@ -304,8 +307,8 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 Load the plugin from a checkout instead of the marketplace:
 
 ```sh
-git clone https://github.com/jialelin2007/cc-codex-bridge
-claude --plugin-dir ./cc-codex-bridge
+git clone https://github.com/AcceleratorPan/cc-subagent-bridge
+claude --plugin-dir ./cc-subagent-bridge
 ```
 
 Check and test it. There is no build step or `npm install`; Claude Code runs the TypeScript hooks directly.
@@ -340,6 +343,6 @@ Bug reports, ideas and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBU
 
 ## License
 
-[MIT](LICENSE) © Jiale Lin
+[MIT](LICENSE) © AcceleratorPan
 
 This is an independent community project. It is not affiliated with, endorsed by or sponsored by Anthropic or OpenAI. Claude and Claude Code are trademarks of Anthropic; OpenAI and Codex are trademarks of OpenAI.

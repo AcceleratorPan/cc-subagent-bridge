@@ -13,8 +13,9 @@ function record(entry) {
 }
 
 record({ event: 'start', argv: process.argv.slice(2) })
+const subcommand = process.argv[2]
 
-if (process.argv[2] === 'usage') {
+if (subcommand === 'usage') {
   process.stdout.write(
     'Gemini Models\tWeekly Limit Remaining\t80%\t2026-12-08T00:00:00Z\n' +
       'Gemini Models\tFive Hour Limit Remaining\t90%\t2026-12-06T05:00:00Z\n',
@@ -22,8 +23,8 @@ if (process.argv[2] === 'usage') {
   process.exit(0)
 }
 
-if (process.argv[2] !== 'acp') {
-  process.stderr.write(`fake-agy: unexpected subcommand ${process.argv[2]}\n`)
+if (subcommand !== 'acp') {
+  process.stderr.write(`fake-agy: unexpected subcommand ${subcommand}\n`)
   process.exit(2)
 }
 
@@ -91,7 +92,7 @@ const CONFIG_OPTIONS = [
     name: 'Mode',
     category: 'mode',
     type: 'select',
-    currentValue: 'default',
+    currentValue: scenario === 'current-plan' ? 'plan' : 'default',
     options: [
       { value: 'default', name: 'Default' },
       { value: 'plan', name: 'Plan' },
@@ -107,6 +108,18 @@ function updateConfigOption(configId, value) {
 }
 
 function respondConfig(method, id, params) {
+  if (scenario === 'plan-unavailable' && (params?.configId === 'mode' || method === 'session/set_mode')) {
+    respondError(id, -32602, 'plan mode unavailable')
+    return
+  }
+  if (method === 'session/set_model' && params?.modelId) {
+    const suffix = /-(low|medium|high|xhigh)$/i.exec(params.modelId)
+    const base = suffix ? params.modelId.slice(0, -suffix[0].length) : params.modelId
+    updateConfigOption('model', base)
+    if (suffix) updateConfigOption('thought_level', suffix[1].toLowerCase())
+    respond(id, {})
+    return
+  }
   if (method === 'session/set_config_option' && params?.configId) {
     respond(id, { configOptions: updateConfigOption(params.configId, params.value) })
     return
@@ -124,7 +137,13 @@ let promptCount = 0
 let storedMcpServers = []
 
 const rl = createInterface({ input: process.stdin })
-rl.on('close', () => process.exit(0))
+if (scenario === 'cancel-stuck') {
+  process.on('SIGTERM', () => {})
+  setInterval(() => {}, 1000)
+} else {
+  rl.on('close', () => process.exit(0))
+  process.stdin.on('end', () => process.exit(0))
+}
 rl.on('line', async line => {
   if (!line.trim()) return
   let msg
@@ -147,10 +166,12 @@ rl.on('line', async line => {
   record({ event: 'rpc', method, params })
 
   if (method === 'session/cancel') {
+    if (scenario === 'cancel-stuck') return
     if (activePromptId !== null) {
       const pid = activePromptId
       activePromptId = null
-      respond(pid, { stopReason: 'cancelled', usage: { inputTokens: 10, cachedReadTokens: 0, cachedWriteTokens: 0, outputTokens: 2, thoughtTokens: 0 } })
+      const stopReason = scenario === 'steer-complete-race' ? 'end_turn' : 'cancelled'
+      respond(pid, { stopReason, usage: { inputTokens: 10, cachedReadTokens: 0, cachedWriteTokens: 0, outputTokens: 2, thoughtTokens: 0 } })
     }
     return
   }
@@ -242,6 +263,12 @@ rl.on('line', async line => {
     case 'session/set_config_option':
     case 'session/set_model':
     case 'session/set_mode':
+      if (scenario === 'cancel-config' && params?.configId === 'model') {
+        const deadline = Date.now() + 4000
+        while (!fs.existsSync(logFile + '.continue') && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 10))
+        }
+      }
       respondConfig(method, id, params)
       break
 
@@ -253,14 +280,55 @@ rl.on('line', async line => {
 
       if (scenario === 'quota-429') {
         activePromptId = null
-        respondError(id, 429, 'RESOURCE_EXHAUSTED: quota exceeded')
+        respondError(id, 429, 'Too busy')
         break
       }
       if (scenario === 'crash-exit') {
         process.stderr.write('fatal crash in agy\n')
         process.exit(1)
       }
-      if (scenario === 'cancel-sigterm') {
+      if (scenario.startsWith('elicitation-')) {
+        const form = {
+          sessionId: sid,
+          mode: 'form',
+          message: 'Which changes should I make?',
+          requestedSchema: {
+            type: 'object',
+            properties: {
+              q1: { type: 'string', oneOf: [{ const: '1', title: 'Small change' }, { const: '2', title: 'Full change' }] },
+              q1_other: { type: 'string', title: 'Other details' },
+              features: { type: 'array', minItems: 1, items: { anyOf: [{ const: 'a' }, { const: 'b' }] } },
+            },
+            required: ['features'],
+          },
+        }
+        const requestId = serverReqId
+        const answer = requestClient('elicitation/create', form)
+        if (scenario === 'elicitation-agent-cancel') {
+          notify('$/cancel_request', { requestId })
+        }
+        if (scenario === 'elicitation-completed') {
+          activePromptId = null
+          respond(id, { stopReason: 'end_turn' })
+        }
+        const result = await answer
+        record({ event: 'elicitation_answer', result })
+        if (scenario === 'elicitation-interrupt' || scenario === 'elicitation-completed') break
+        if (scenario === 'elicitation-form') {
+          const second = await requestClient('elicitation/create', { ...form, message: 'Any final preferences?' })
+          record({ event: 'elicitation_answer', result: second })
+          const urlResult = await requestClient('elicitation/create', { sessionId: sid, mode: 'url', message: 'Authorize access.' })
+          record({ event: 'elicitation_answer', result: urlResult })
+        }
+        notify('session/update', {
+          sessionId: sid,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Question flow finished.' } },
+        })
+        activePromptId = null
+        respond(id, { stopReason: 'end_turn' })
+        break
+      }
+      if (scenario === 'cancel-sigterm' || scenario === 'cancel-stuck') {
         notify('session/update', {
           sessionId: sid,
           update: {
@@ -328,20 +396,21 @@ rl.on('line', async line => {
         respond(id, { stopReason: 'end_turn', usage: { inputTokens: 50, cachedReadTokens: 0, cachedWriteTokens: 0, outputTokens: 5, thoughtTokens: 0 } })
         break
       }
-      if (scenario === 'steer-preempt') {
-        if (promptCount === 1) {
+      if (scenario === 'steer-preempt' || scenario === 'steer-cap' || scenario === 'steer-complete-race') {
+        if (promptCount === 1 || scenario === 'steer-cap') {
           notify('session/update', {
             sessionId: sid,
             update: {
               sessionUpdate: 'tool_call',
-              toolCallId: 'exec_slow_preempt',
+              toolCallId: `exec_slow_preempt_${promptCount}`,
               kind: 'execute',
               status: 'in_progress',
               rawInput: { CommandLine: 'sleep 20' },
               title: 'sleep 20',
             },
           })
-          break
+          if (scenario !== 'steer-cap' || promptCount !== 6) break
+          await new Promise(resolve => setTimeout(resolve, 350))
         }
         notify('session/update', {
           sessionId: sid,
@@ -447,5 +516,3 @@ rl.on('line', async line => {
       respondError(id, -32601, `Method not found: ${method}`)
   }
 })
-
-process.stdin.on('end', () => process.exit(0))

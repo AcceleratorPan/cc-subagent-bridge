@@ -2,8 +2,9 @@
 // the plugin's options, the directive, the Agent call and Claude's
 // permission mode turn into the settings of a codex run.
 
+export { NAME_PREFIX, sessionName, slug } from '../shared'
+
 export const AGENT_NAME = 'codex'
-export const NAME_PREFIX = 'claude-subagent-'
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const
 
 export type Effort = (typeof EFFORTS)[number]
@@ -66,24 +67,6 @@ export function parseDirective(text: string): { directive: Directive; body: stri
     else if (key === 'sandbox' && SANDBOXES.includes(value)) directive.sandbox = value as Sandbox
   }
   return { directive, body: text.slice(match[0].length).replace(/^\s*\n/, '') }
-}
-
-/** A session-name slug: letters (any script), digits, `-` and `_`; at most 48. */
-export function slug(text: string): string {
-  return text
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}_-]+/gu, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, 48)
-    .replace(/-$/, '')
-}
-
-/** The codex session name, always `claude-subagent-<name>`. */
-export function sessionName(name: string): string {
-  const bare = name.startsWith(NAME_PREFIX) ? name.slice(NAME_PREFIX.length) : name
-  return NAME_PREFIX + (slug(bare) || 'agent')
 }
 
 const isSet = (value: string | undefined) => value !== undefined && value !== '' && value !== 'inherit'
@@ -155,10 +138,8 @@ export function resolveSettings(input: {
 /** What codex is told about its place, on a new session only. */
 export function roleInstructions(): string {
   return [
-    'You are running as a subagent of Claude (Claude Code), the lead agent.',
-    'Claude delegated the task in the user message to you and will read only your final message, so make it a self-contained report:',
-    'what you did, what changed (files), how you verified it, and anything left open or uncertain.',
-    'Messages that arrive while you work come from Claude: fold them into the task.',
-    'Nobody can answer approval prompts or questions mid-task; decide for yourself and say what you assumed.',
+    'You are Claude Code’s subagent. Do the delegated task and incorporate Claude’s messages while you work.',
+    'Work autonomously within your permissions. For essential clarification, ask Claude via request_user_input or send_message.',
+    'Claude reads your final reply. Report what you did, files changed, verification, and open issues.',
   ].join(' ')
 }
