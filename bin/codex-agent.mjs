@@ -14,16 +14,15 @@
 
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { emit, readStdin, steerWarnings, truncateCommandOutput } from './bridge-io.mjs'
+import { emit, listenControl, readStdin, steerWarnings, truncateCommandOutput, withDirLock } from './bridge-io.mjs'
 import { createQuestions } from './bridge-questions.mjs'
 import { SEND_MESSAGE_TOOL } from './bridge-tools.mjs'
 
-const VERSION = '0.4.0'
+const VERSION = '0.4.1'
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 const NOTE_LIMIT = 600
 const CANCELLED_QUESTION = Symbol('cancelled question')
@@ -156,7 +155,7 @@ class AppServer {
     this.child.stdin.end()
     const term = setTimeout(() => this.child.kill('SIGTERM'), 500).unref()
     const kill = setTimeout(() => this.child.kill('SIGKILL'), 1000).unref()
-    await this.exited
+    await Promise.all([this.exited, this.disconnected])
     clearTimeout(term)
     clearTimeout(kill)
   }
@@ -366,28 +365,6 @@ async function findThreadByName(server, cwd, name) {
   } while (cursor)
 }
 
-// Helpers started side by side would pick the same free name: one at a time.
-async function withNameLock(task) {
-  const lock = path.join(os.tmpdir(), `cc-subagent-bridge-names-${os.userInfo().uid}.lock`)
-  for (;;) {
-    try {
-      fs.mkdirSync(lock)
-      break
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err
-      try {
-        if (Date.now() - fs.statSync(lock).mtimeMs > 30_000) fs.rmSync(lock, { recursive: true, force: true })
-      } catch {}
-      await new Promise(resolve => setTimeout(resolve, 50 + Math.random() * 100))
-    }
-  }
-  try {
-    return await task()
-  } finally {
-    fs.rmSync(lock, { recursive: true, force: true })
-  }
-}
-
 // thread/list leaves out threads that have no turn on disk yet, such as one
 // a helper beside this one named a moment ago; codex's name index has them.
 function indexedNames(codexHome) {
@@ -405,14 +382,17 @@ function indexedNames(codexHome) {
 }
 
 async function nameThread(server, cwd, threadId, base) {
-  return withNameLock(async () => {
+  const home = path.resolve(cwd || process.cwd(), server.codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex'))
+  const lock = path.join(home, '.cc-subagent-bridge-names.lock')
+  // Helpers started side by side would pick the same free name: one at a time.
+  return withDirLock(lock, async () => {
     const listed = await server.request('thread/list', { cwd, searchTerm: base, limit: 100, sourceKinds: SOURCE_KINDS })
-    const taken = new Set([...(listed.data ?? []).map(t => t.name), ...(server.codexHome ? indexedNames(server.codexHome) : [])])
+    const taken = new Set([...(listed.data ?? []).map(t => t.name), ...indexedNames(home)])
     let name = base
     for (let n = 2; taken.has(name); n++) name = `${base}-${n}`
     await server.request('thread/name/set', { threadId, name })
     return name
-  })
+  }, { timeoutMessage: `Timed out waiting for the Codex session name lock at ${lock}` })
 }
 
 // `model` is the caller's own choice; `defaultModel` applies to a new thread only.
@@ -702,12 +682,8 @@ async function run(req) {
   let closing
   const close = () => closing ??= (async () => {
     questions.cancelAll()
-    try {
-      control?.close()
-      if (req.controlSocket) fs.rmSync(req.controlSocket, { force: true })
-    } finally {
-      await server.close()
-    }
+    if (control) await control.close(() => server.close())
+    else await server.close()
   })()
   let stopping = false
   const stop = async () => {
@@ -728,22 +704,10 @@ async function run(req) {
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, stop)
   process.stdout.on('error', stop)
 
-  if (req.controlSocket) {
-    fs.mkdirSync(path.dirname(req.controlSocket), { recursive: true, mode: 0o700 })
-    fs.rmSync(req.controlSocket, { force: true })
-    control = http.createServer(async (request, response) => {
-      const reply = (status, payload) => {
-        if (response.destroyed) return
-        response.writeHead(status, { 'content-type': 'application/json' })
-        response.end(JSON.stringify(payload))
-      }
-      try {
-        request.setEncoding('utf8')
-        let body = ''
-        for await (const chunk of request) body += chunk
-        if (response.destroyed) return
-        const data = JSON.parse(body || '{}')
-        if (request.url === '/steer') {
+  try {
+    if (req.controlSocket) {
+      control = listenControl(req.controlSocket, async (route, data, reply) => {
+        if (route === '/steer') {
           if (finished || interrupting || steerClosed) return reply(409, { ok: false, reason: 'the codex turn has ended' })
           if (drainingEarly) {
             early.push(data.text)
@@ -753,31 +717,26 @@ async function run(req) {
           emit({ type: 'steered', text: data.text })
           return reply(200, { ok: true })
         }
-        if (request.url === '/tool-result') {
+        if (route === '/tool-result') {
           const answer = calls.get(data.callId)
           if (!answer) return reply(404, { ok: false })
           calls.delete(data.callId)
           answer({ result: { contentItems: [{ type: 'inputText', text: String(data.text ?? '') }], success: !data.isError } })
           return reply(200, { ok: true })
         }
-        if (request.url === '/question-answer') {
+        if (route === '/question-answer') {
           const { status, reason } = questions.answer(data.questionId, data.answer)
           return reply(status, { ok: status === 200, reason })
         }
-        if (request.url === '/interrupt') {
+        if (route === '/interrupt') {
           await interrupt()
           return reply(200, { ok: true })
         }
         reply(404, { ok: false })
-      } catch (err) {
-        reply(500, { ok: false, reason: err.message })
-      }
-    })
-    await new Promise(resolve => control.listen(req.controlSocket, resolve))
-  }
-  emit({ type: 'ready' })
-
-  try {
+      })
+      await control.ready
+    }
+    emit({ type: 'ready' })
     await server.initialize()
     const opened = await openThread(server, req)
     const { response } = opened
@@ -835,13 +794,14 @@ async function run(req) {
     drainingEarly = false
 
     const tailing = tail && setInterval(readRollout, 300)
+    tailing?.unref()
     const turn = await Promise.race([
       done,
       server.disconnected.then(err => { throw err }),
     ]).finally(() => clearInterval(tailing))
     if (tail) {
       // The rollout's last lines can land just after the turn's end.
-      await new Promise(resolve => setTimeout(resolve, 200))
+      await delay(200)
       readRollout()
     }
     const final = pendingMessage ?? lastMessage

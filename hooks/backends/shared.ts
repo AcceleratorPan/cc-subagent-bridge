@@ -1,6 +1,9 @@
 import type { RunContext, RunIntent } from '../core/types'
 
 export const NAME_PREFIX = 'claude-subagent-'
+export const SANDBOXES = ['read-only', 'workspace-write', 'danger-full-access'] as const
+export type Sandbox = (typeof SANDBOXES)[number]
+
 export const agentTools = {
   reportTag: '[cc-subagent-bridge]',
   agentTools: ['Bash', 'Edit', 'Write', 'SendMessage'],
@@ -8,6 +11,75 @@ export const agentTools = {
 } as const
 
 export const isSet = (value: string | undefined): value is string => value !== undefined && value !== '' && value !== 'inherit'
+export const showOption = (value: string | undefined, fallback: string): string => (isSet(value) ? value : fallback)
+
+export type BaseDirective<E extends string, S extends Sandbox = Sandbox> = {
+  model?: string
+  name?: string
+  effort?: E
+  sandbox?: S
+  fresh?: boolean
+}
+
+export function parseDirectiveLine<
+  E extends string,
+  S extends Sandbox,
+  D extends BaseDirective<E, S> = BaseDirective<E, S>,
+>(
+  text: string,
+  pattern: RegExp,
+  efforts: readonly E[],
+  sandboxes: readonly S[],
+  extra?: (key: string, value: string, directive: D) => void,
+): { directive: D; body: string } {
+  const match = pattern.exec(text)
+  if (!match) return { directive: {} as D, body: text }
+  const directive = {} as D
+  for (const token of (match[1] ?? '').trim().split(/\s+/).filter(Boolean)) {
+    const [rawKey = '', ...rest] = token.split('=')
+    const key = rawKey.toLowerCase()
+    const value = rest.join('=')
+    if (key === 'new' && value === '') directive.fresh = true
+    else if (key === 'model' && value) directive.model = value
+    else if (key === 'name' && value) directive.name = value
+    else if (key === 'effort' && (efforts as readonly string[]).includes(value)) directive.effort = value as E
+    else if (key === 'sandbox' && (sandboxes as readonly string[]).includes(value)) directive.sandbox = value as S
+    else extra?.(key, value, directive)
+  }
+  return { directive, body: text.slice(match[0].length).replace(/^\s*\n/, '') }
+}
+
+export type ModelEffortSettings<E extends string> = {
+  model?: string
+  defaultModel?: string
+  effort?: E
+  effortStep?: -1 | 1
+  defaultEffort?: E
+}
+
+export function resolveModelAndEffort<E extends string>(
+  efforts: readonly E[],
+  input: {
+    defaultModel?: string
+    defaultEffort?: string
+    directiveModel?: string
+    directiveEffort?: E
+    agentEffort?: string
+  },
+): ModelEffortSettings<E> {
+  const settings: ModelEffortSettings<E> = {}
+  if (input.directiveModel) settings.model = input.directiveModel
+  else if (isSet(input.defaultModel)) settings.defaultModel = input.defaultModel.trim()
+
+  if (isSet(input.defaultEffort) && (efforts as readonly string[]).includes(input.defaultEffort)) {
+    settings.defaultEffort = input.defaultEffort as E
+  }
+  if (input.directiveEffort) settings.effort = input.directiveEffort
+  else if (input.agentEffort === 'lower') settings.effortStep = -1
+  else if (input.agentEffort === 'higher') settings.effortStep = 1
+  else if (input.agentEffort && (efforts as readonly string[]).includes(input.agentEffort)) settings.effort = input.agentEffort as E
+  return settings
+}
 
 /** A session-name slug: letters (any script), digits, hyphens and underscores. */
 export function slug(text: string): string {
@@ -48,4 +120,26 @@ const tokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 
 
 export function sessionUsage(usage: { inputTokens: number; cachedInputTokens: number; outputTokens: number }): string {
   return `session tokens ${tokens(usage.inputTokens)} in (${tokens(usage.cachedInputTokens)} cached) / ${tokens(usage.outputTokens)} out`
+}
+
+export function formatReportBody(label: string, final: { status: string; text?: unknown; error?: unknown; halt?: boolean }): string {
+  const body = String(final.text ?? '').trim()
+  if (final.status === 'completed') return body || `(${label} finished without a final message)`
+  if (final.status === 'interrupted') return `⚠ The ${label} turn was interrupted.${body ? `\n\nLast message:\n${body}` : ''}`
+  const errText = String(final.error ?? final.status)
+  const haltNote = final.halt && !/do not retry/i.test(errText) ? ' (Do not retry automatically; inform the user.)' : ''
+  return `⚠ The ${label} turn failed: ${errText}${haltNote}${body ? `\n\nLast message:\n${body}` : ''}`
+}
+
+export function fallbackPrompt(title: string, label: string, cli: string): string {
+  return (
+    `You stand in for ${title} agent served by the cc-subagent-bridge plugin, which failed to take over this turn. ` +
+    `Call no tool. Your whole report is: "cc-subagent-bridge error: the ${label} bridge did not handle this turn; check that the plugin is loaded and that node and ${cli} are on PATH."`
+  )
+}
+
+export function pluginOrderLine(after: readonly string[], label: string, command: string): string {
+  return after.length === 0
+    ? `Plugin order: cc-subagent-bridge comes last, so every mod sees ${label} tool calls.`
+    : `Plugin order: ${after.join(', ')} come after cc-subagent-bridge and see no ${label} tool calls; /${command} order moves it last.`
 }

@@ -40,10 +40,10 @@ body:
     validations:
       required: true
   - type: input
-    id: codex-version
+    id: backend-version
     attributes:
-      label: codex version
-      description: Output of `codex --version`.
+      label: Affected backend version
+      description: Output of `codex --version` or `agy --version` for the backend involved.
     validations:
       required: true
   - type: input
@@ -63,10 +63,10 @@ body:
     validations:
       required: true
   - type: textarea
-    id: codex-command
+    id: bridge-command
     attributes:
-      label: Output of /codex
-      description: Run `/codex` in the Claude Code session where it happened.
+      label: Output of /codex or /agy
+      description: Run the affected backend's command in the Claude Code session where it happened.
       render: text
   - type: textarea
     id: logs
@@ -81,4 +81,4 @@ body:
       options:
         - label: I searched the existing issues.
           required: true
-        - label: "`codex` works on its own in this directory (for example `codex exec \"say hi\"`)."
+        - label: The affected backend works on its own in this directory.

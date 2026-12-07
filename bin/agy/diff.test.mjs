@@ -25,8 +25,10 @@ describe('unifiedHunk', () => {
     assert.deepEqual(hunks[0].lines, [' alpha', '-beta', '+BETA', ' gamma'])
   })
 
-  it('returns empty string for identical texts', () => {
+  it('returns empty string for identical or nullish-empty texts', () => {
     assert.equal(unifiedHunk('same\n', 'same\n'), '')
+    assert.equal(unifiedHunk(null, ''), '')
+    assert.equal(unifiedHunk(undefined, ''), '')
   })
 })
 

@@ -2,6 +2,25 @@ import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { AcpClient } from './acp-client.mjs'
+import { classifyError } from './errors.mjs'
+
+test('ACP drains the final diagnostic before failing a pending request on exit', async () => {
+  const client = new AcpClient(process.execPath, ['-e', `
+    process.stdin.once('data', () => process.stderr.write('429 RESOURCE_EXHAUSTED\\n', () => process.exit(1)))
+  `], process.cwd())
+  client.child.stderr.pause()
+  client.child.once('exit', () => client.child.stderr.resume())
+  try {
+    await assert.rejects(client.request('session/prompt', {}, 1000), err => {
+      assert.match(err.stderrTail, /429 RESOURCE_EXHAUSTED/)
+      const { kind, halt } = classifyError(err)
+      assert.deepEqual({ kind, halt }, { kind: 'quota', halt: true })
+      return true
+    })
+  } finally {
+    await client.close()
+  }
+})
 
 test('ACP settles long requests when stdin is unwritable or reports an asynchronous write error', async () => {
   for (const asyncWrite of [false, true]) {

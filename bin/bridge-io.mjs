@@ -1,3 +1,58 @@
+import { once } from 'node:events'
+import fs from 'node:fs'
+import http from 'node:http'
+import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+
+export function listenControl(socket, onRequest) {
+  const dir = path.dirname(socket)
+  fs.mkdirSync(dir, { mode: 0o700 })
+  const connections = new Set()
+  const server = http.createServer(async (request, response) => {
+    const reply = (status, payload) => {
+      if (response.destroyed) return
+      response.writeHead(status, { 'content-type': 'application/json' })
+      response.end(JSON.stringify(payload))
+    }
+    try {
+      request.setEncoding('utf8')
+      let body = ''
+      for await (const chunk of request) body += chunk
+      if (response.destroyed) return
+      const data = JSON.parse(body || '{}')
+      await onRequest(request.url, data, reply, response)
+    } catch (err) {
+      reply(500, { ok: false, reason: err.message })
+    }
+  })
+  server.on('connection', connection => {
+    connections.add(connection)
+    connection.once('close', () => connections.delete(connection))
+  })
+  const ready = (async () => {
+    await once(server.listen(socket), 'listening')
+    fs.chmodSync(socket, 0o600)
+  })()
+  return {
+    ready,
+    async close(closeBackend) {
+      const closed = new Promise(resolve => server.close(resolve))
+      try {
+        await closeBackend()
+      } finally {
+        for (const connection of connections) connection.destroy()
+        await closed
+        // Node has unlinked the socket by this point.
+        try {
+          fs.rmdirSync(dir)
+        } catch (err) {
+          if (err.code !== 'ENOENT') console.error(err.message)
+        }
+      }
+    },
+  }
+}
+
 export function emit(event) {
   try {
     process.stdout.write(JSON.stringify(event) + '\n')
@@ -21,4 +76,33 @@ export function steerWarnings(notSubmitted, unknown) {
   if (notSubmitted) warnings.push(`Accepted steer messages not submitted: ${notSubmitted}.`)
   if (unknown) warnings.push(`Accepted steer messages with unknown submission result: ${unknown}.`)
   return warnings
+}
+
+export async function withDirLock(lockDir, task, { staleMs = 30_000, maxWaitMs = 10_000, timeoutMessage } = {}) {
+  fs.mkdirSync(path.dirname(lockDir), { recursive: true, mode: 0o700 })
+  const deadline = performance.now() + maxWaitMs
+  for (;;) {
+    try {
+      fs.mkdirSync(lockDir, { mode: 0o700 })
+      break
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err
+      try {
+        if (Date.now() - fs.statSync(lockDir).mtimeMs > staleMs) {
+          fs.rmSync(lockDir, { recursive: true, force: true })
+          continue
+        }
+      } catch {}
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) {
+        throw new Error(timeoutMessage ?? `Timed out waiting for lock at ${lockDir}`)
+      }
+      await delay(Math.min(50 + Math.random() * 100, Math.max(1, remaining)))
+    }
+  }
+  try {
+    return await task()
+  } finally {
+    fs.rmSync(lockDir, { recursive: true, force: true })
+  }
 }

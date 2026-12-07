@@ -45,7 +45,7 @@ export type CommandContext = {
   options: Record<string, unknown>
   args: string
   cwd: string
-  /** Runs a one-shot helper op via $.process.run and returns parsed JSONL events; throws on error event. */
+  /** Runs a one-shot helper op via $.process.run and returns parsed JSONL events. Throws on failure. */
   runHelper(op: string, payload: Record<string, unknown>, timeoutMs?: number): Promise<HelperEvent[]>
   /** Enabled plugins listed after this plugin (they do not see mirrored tool calls). */
   pluginsAfter: string[]

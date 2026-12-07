@@ -316,8 +316,7 @@ Check and test it. There is no build step or `npm install`; Claude Code runs the
 ```sh
 claude plugin validate .              # check the manifests and the hooks module
 claude plugin test .                  # run hooks/**/*.test.ts
-node --test bin/agy/ test/            # run AGY helper unit + fake-agy integration tests
-node --check bin/*.mjs bin/agy/*.mjs
+node --test bin/agy/*.test.mjs test/*.test.mjs  # run Node helper tests for both backends
 ```
 
 Layout:
@@ -333,7 +332,7 @@ Layout:
 | `hooks/core/types.ts` | `BackendAdapter` interface and shared bridge contracts |
 | `hooks/backends/codex/*` | Codex backend adapter, policy, and report formatter (`@codex`, `/codex`) |
 | `hooks/backends/agy/*` | AGY backend adapter, ceiling policy, and report formatter (`@agy`, `/agy`) |
-| `bin/codex-agent.mjs` | Node helper driving `codex app-server` (`run` / `list` / `config`) |
+| `bin/codex-agent.mjs` | Node helper driving `codex app-server` (`run` / `list` / `config` / `status`) |
 | `bin/agy-agent.mjs` | Node helper driving `agy acp --stdio` (`run` / `list` / `usage`) |
 | `bin/agy/*` | AGY ACP JSON-RPC client, strict argv builder (`no --agent`), permission handler, event mapper, unified diff converter, error classifier, session store, and stdio MCP `send_message` server |
 

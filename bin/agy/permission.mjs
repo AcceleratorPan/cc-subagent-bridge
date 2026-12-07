@@ -1,19 +1,15 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { BRIDGE_MCP_SERVER, SEND_MESSAGE_TOOL } from '../bridge-tools.mjs'
 
 const READ_KINDS = new Set(['read', 'search', 'think', 'fetch'])
 const WRITE_KINDS = new Set(['edit', 'delete', 'move'])
-const SEND_MESSAGE_NAME = /(?:^|[:/._\-\s])send_message$/i
+const BRIDGE_SEND_MESSAGE = `mcp_${BRIDGE_MCP_SERVER}_${SEND_MESSAGE_TOOL.name}`
 const PATH_FIELDS = ['Path', 'path', 'file_path', 'TargetFile', 'Destination', 'NewPath', 'newPath']
-const PERMISSION_INPUT_FIELDS = [...PATH_FIELDS, 'tool', 'name']
 
 /** Matches our local `cc-bridge` MCP `send_message` tool call while rejecting shell/edit spoofing. */
 export function isBridgeSendMessage(toolCall) {
-  const kind = toolCall?.kind
-  if (kind === 'execute' || WRITE_KINDS.has(kind)) return false
-  const raw = toolCall?.rawInput ?? {}
-  const candidates = [toolCall?.name, toolCall?.title, raw.tool, raw.name]
-  return candidates.some(v => typeof v === 'string' && SEND_MESSAGE_NAME.test(v.trim()))
+  return toolCall?.name === BRIDGE_SEND_MESSAGE && toolCall.kind !== 'execute' && !WRITE_KINDS.has(toolCall.kind)
 }
 
 function resolveNearestRealPath(targetPath, cwd) {
@@ -74,7 +70,7 @@ export function permissionContext(toolCall) {
   return {
     toolCallId, kind, name, title,
     rawInput: Object.fromEntries(
-      PERMISSION_INPUT_FIELDS.flatMap(key => typeof rawInput?.[key] === 'string' ? [[key, rawInput[key]]] : []),
+      PATH_FIELDS.flatMap(key => typeof rawInput?.[key] === 'string' ? [[key, rawInput[key]]] : []),
     ),
     content: content.flatMap(item => item?.type === 'diff' ? [{ type: 'diff', path: item.path, newPath: item.newPath }] : []),
     locations: locations.map(loc => ({ path: loc?.path })),

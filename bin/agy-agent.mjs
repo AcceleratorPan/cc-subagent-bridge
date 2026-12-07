@@ -7,9 +7,6 @@
 //   op "usage" -> usage     (stdout summary of `agy usage`)
 
 import { spawn } from 'node:child_process'
-import fs from 'node:fs'
-import http from 'node:http'
-import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AcpClient } from './agy/acp-client.mjs'
 import { buildAgyArgs } from './agy/args.mjs'
@@ -18,10 +15,11 @@ import { classifyError, isSessionNotFoundError } from './agy/errors.mjs'
 import { AcpMapper } from './agy/mapper.mjs'
 import { decidePermission } from './agy/permission.mjs'
 import { claimName, find as findSession, findById as findSessionById, list as listSessions, remove as removeSession, touch as touchSession } from './agy/session-store.mjs'
-import { emit, readStdin, steerWarnings } from './bridge-io.mjs'
+import { emit, listenControl, readStdin, steerWarnings } from './bridge-io.mjs'
 import { createQuestions } from './bridge-questions.mjs'
+import { BRIDGE_MCP_SERVER } from './bridge-tools.mjs'
 
-const VERSION = '0.4.0'
+const VERSION = '0.4.1'
 const USAGE_LIMIT = 1500
 const MAX_PREEMPTS = 5
 const CANCEL_GRACE_MS = 4000
@@ -212,9 +210,9 @@ async function run(req) {
   let shutdownDeadline
   let closing
   const closeResources = () => closing ??= (async () => {
-    control?.close()
-    if (req.controlSocket) fs.rmSync(req.controlSocket, { force: true })
-    await client?.close(shutdownDeadline === undefined ? undefined : shutdownDeadline - performance.now())
+    const closeClient = () => client?.close(shutdownDeadline === undefined ? undefined : shutdownDeadline - performance.now())
+    if (control) await control.close(closeClient)
+    else await closeClient()
   })()
 
   const stop = async () => {
@@ -222,28 +220,34 @@ async function run(req) {
     shutdownDeadline = performance.now() + STOP_TIMEOUT_MS
     requestCancel()
     await Promise.race([promptDone, new Promise(r => setTimeout(r, CANCEL_GRACE_MS).unref())])
-    await closeResources()
-    process.exit(130)
+    try {
+      await closeResources()
+    } finally {
+      process.exit(130)
+    }
   }
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, stop)
   process.stdout.on('error', stop)
 
-  if (req.controlSocket) {
-    fs.mkdirSync(path.dirname(req.controlSocket), { recursive: true, mode: 0o700 })
-    fs.rmSync(req.controlSocket, { force: true })
-    control = http.createServer(async (request, response) => {
-      const reply = (status, payload) => {
-        if (response.destroyed) return
-        response.writeHead(status, { 'content-type': 'application/json' })
-        response.end(JSON.stringify(payload))
-      }
-      try {
-        request.setEncoding('utf8')
-        let body = ''
-        for await (const chunk of request) body += chunk
-        if (response.destroyed) return
-        const data = JSON.parse(body || '{}')
-        if (request.url === '/steer') {
+  const claimSession = async threadId => {
+    if (userCancelRequested) return false
+    if (!req.claimSession) return true
+    if (!control) throw new Error('agy session ownership requires a control socket')
+    let timer
+    return new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('timed out waiting for agy session ownership')), 10_000)
+      pendingClaim = { threadId, resolve }
+      emit({ type: 'session-claim', threadId })
+    }).finally(() => {
+      clearTimeout(timer)
+      pendingClaim = undefined
+    })
+  }
+
+  try {
+    if (req.controlSocket) {
+      control = listenControl(req.controlSocket, async (route, data, reply, response) => {
+        if (route === '/steer') {
           if (finished || userCancelRequested) {
             return reply(409, { ok: false, reason: 'agy already finished' })
           }
@@ -267,18 +271,18 @@ async function run(req) {
           }
           return reply(409, { ok: false, reason: 'agy cannot take messages mid-turn', deferToNextTurn: true })
         }
-        if (request.url === '/interrupt') {
+        if (route === '/interrupt') {
           requestCancel()
           return reply(200, { ok: true })
         }
-        if (request.url === '/session-claim') {
+        if (route === '/session-claim') {
           if (!pendingClaim || data.threadId !== pendingClaim.threadId) {
             return reply(404, { ok: false, reason: 'unknown session claim' })
           }
           pendingClaim.resolve(data.granted === true)
           return reply(200, { ok: true })
         }
-        if (request.url === '/outbound-call') {
+        if (route === '/outbound-call') {
           if (userCancelRequested || preempting || finished) return reply(409, { ok: false, reason: 'agy turn is no longer taking tool calls' })
           const callId = `agy-call-${++callSeq}`
           const answerPromise = new Promise(resolve => {
@@ -296,42 +300,22 @@ async function run(req) {
           const result = await answerPromise
           return reply(200, result)
         }
-        if (request.url === '/tool-result') {
+        if (route === '/tool-result') {
           const resolve = pendingCalls.get(data.callId)
           if (!resolve) return reply(404, { ok: false, reason: 'unknown callId' })
           pendingCalls.delete(data.callId)
           resolve({ text: String(data.text ?? ''), isError: Boolean(data.isError) })
           return reply(200, { ok: true })
         }
-        if (request.url === '/question-answer') {
+        if (route === '/question-answer') {
           const { status, reason } = questions.answer(data?.questionId, data?.answer)
           return reply(status, reason ? { ok: false, reason } : { ok: true })
         }
         reply(404, { ok: false })
-      } catch (err) {
-        reply(500, { ok: false, reason: err.message })
-      }
-    })
-    await new Promise(resolve => control.listen(req.controlSocket, resolve))
-  }
-  emit({ type: 'ready' })
-
-  const claimSession = async threadId => {
-    if (userCancelRequested) return false
-    if (!req.claimSession) return true
-    if (!control) throw new Error('agy session ownership requires a control socket')
-    let timer
-    return new Promise((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error('timed out waiting for agy session ownership')), 10_000)
-      pendingClaim = { threadId, resolve }
-      emit({ type: 'session-claim', threadId })
-    }).finally(() => {
-      clearTimeout(timer)
-      pendingClaim = undefined
-    })
-  }
-
-  try {
+      })
+      await control.ready
+    }
+    emit({ type: 'ready' })
     mapper = new AcpMapper({ permission, replaying: true })
     client = new AcpClient(agyPath, agyArgs, cwd, {
       onNotification: (method, params) => {
@@ -390,7 +374,7 @@ async function run(req) {
     const mcpServer = new URL('./agy/mcp-bridge-server.mjs', import.meta.url)
     const mcpServers =
       req.claudeTools && req.controlSocket
-        ? [{ name: 'cc-bridge', command: process.execPath, args: [fileURLToPath(mcpServer), '--socket', req.controlSocket], env: [] }]
+        ? [{ name: BRIDGE_MCP_SERVER, command: process.execPath, args: [fileURLToPath(mcpServer), '--socket', req.controlSocket], env: [] }]
         : []
 
     const existing = req.sessionId

@@ -32,24 +32,39 @@ export class AcpClient {
       this.stderr = (this.stderr + chunk).slice(-4000)
     })
 
+    let pipeTimer
+    let disconnect
+    this.disconnected = new Promise(resolve => { disconnect = resolve })
     const rejectAll = err => {
-      if (!this.fatalError) this.fatalError = err
+      if (this.fatalError) return
+      clearTimeout(pipeTimer)
+      this.fatalError = err
       for (const { timer, reject } of this.pending.values()) {
         if (timer) clearTimeout(timer)
         reject(this.fatalError)
       }
       this.pending.clear()
+      disconnect()
     }
-    this.child.stdin.on('error', err => rejectAll(Object.assign(err, { transportClosed: true })))
+    const rejectExit = (code, signal) => rejectAll(Object.assign(
+      new Error(`agy acp exited (${signal ?? code})`),
+      { exitCode: code, signal, stderrTail: this.stderr },
+    ))
+    this.failPipe = detail => {
+      if (this.fatalError || pipeTimer) return
+      // Drain stderr on exit, but bound the wait if a process still holds a pipe open.
+      pipeTimer = setTimeout(() => {
+        const { exitCode, signalCode } = this.child
+        if (exitCode !== null || signalCode !== null) rejectExit(exitCode, signalCode)
+        else rejectAll(Object.assign(new Error(detail), { stderrTail: this.stderr, transportClosed: true }))
+      }, 50).unref()
+    }
+    this.child.stdin.on('error', err => this.failPipe(err.message))
 
     this.exited = new Promise(resolve => {
       this.child.once('exit', (code, signal) => {
         process.removeListener('exit', this.onExitHook)
-        const err = Object.assign(
-          new Error(`agy acp exited (${signal ?? code})`),
-          { exitCode: code, signal, stderrTail: this.stderr },
-        )
-        rejectAll(err)
+        this.failPipe('agy acp exited')
         resolve({ code, signal })
       })
       this.child.on('error', err => {
@@ -60,17 +75,12 @@ export class AcpClient {
         }
       })
     })
+    this.child.once('close', rejectExit)
 
     this.rl = createInterface({ input: this.child.stdout })
     this.rl.on('line', line => this.onLine(line))
     this.rl.on('close', () => {
-      if (this.closed) return
-      const t = setTimeout(() => {
-        if (!this.closed) {
-          rejectAll(Object.assign(new Error('agy acp stdout closed unexpectedly'), { stderrTail: this.stderr, transportClosed: true }))
-        }
-      }, 50)
-      t.unref()
+      if (!this.closed) this.failPipe('agy acp stdout closed unexpectedly')
     })
   }
 
@@ -143,6 +153,7 @@ export class AcpClient {
 
   request(method, params, timeoutMs = 30_000) {
     if (this.fatalError) return Promise.reject(this.fatalError)
+    if (this.closed) return Promise.reject(new Error('agy acp stdin is not writable'))
     const id = this.nextId++
     return new Promise((resolve, reject) => {
       const timer = timeoutMs
@@ -153,9 +164,7 @@ export class AcpClient {
         : null
       this.pending.set(id, { timer, resolve, reject })
       this.send({ jsonrpc: '2.0', id, method, params }, err => {
-        if (!err || !this.pending.delete(id)) return
-        clearTimeout(timer)
-        reject(err)
+        if (err && this.pending.has(id)) this.failPipe(err.message)
       })
     })
   }
@@ -193,7 +202,7 @@ export class AcpClient {
     hardTimer.unref()
     let raceTimer
     this.closing = Promise.race([
-      this.exited,
+      Promise.all([this.exited, this.disconnected]),
       new Promise(r => {
         raceTimer = setTimeout(r, Math.max(0, timeoutMs))
         raceTimer.unref()

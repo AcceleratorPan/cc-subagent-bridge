@@ -219,12 +219,11 @@ function startTurn(params) {
       }
     }, 20))
   } else if (process.env.FAKE_CODEX_CONNECTION === 'close-stdout') {
-    setTimeout(() => process.stdout.write('\n', () => fs.closeSync(1)), 20)
+    setTimeout(() => process.stdout.end('\n'), 20)
   } else if (process.env.FAKE_CODEX_CONNECTION === 'final-stderr') {
-    process.stdout.write('\n', () => {
-      fs.closeSync(1)
+    setImmediate(() => process.stdout.end('\n', () => {
       setTimeout(() => process.stderr.write('Final backend diagnostic\n', () => process.exit(17)), 10)
-    })
+    }))
   } else if (process.env.FAKE_CODEX_CONNECTION === 'close-stdin') {
     fs.closeSync(0)
   } else if (process.env.FAKE_CODEX_CONNECTION === 'reconnecting') {
@@ -366,6 +365,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       break
     }
     case 'thread/name/set': {
+      if (process.env.FAKE_CODEX_CONNECTION === 'hang-naming') {
+        notify('error', { error: { message: 'Naming pending' } })
+        break
+      }
       const state = loadState()
       const t = state.threads.find(x => x.id === params.threadId)
       if (t) {

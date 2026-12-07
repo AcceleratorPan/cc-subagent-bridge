@@ -2,23 +2,16 @@
 // the plugin's options, the directive, the Agent call and Claude's
 // permission mode turn into the settings of a codex run.
 
-import { isSet } from '../shared'
-export { NAME_PREFIX, sessionName, slug } from '../shared'
+import { type BaseDirective, parseDirectiveLine, resolveModelAndEffort, SANDBOXES, type Sandbox } from '../shared'
+export { NAME_PREFIX, sessionName, slug, type Sandbox } from '../shared'
 
 export const AGENT_NAME = 'codex'
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const
 
 export type Effort = (typeof EFFORTS)[number]
-export type Sandbox = 'read-only' | 'workspace-write' | 'danger-full-access'
 
-export type Directive = {
-  model?: string
-  name?: string
-  effort?: Effort
+export type Directive = BaseDirective<Effort> & {
   fast?: boolean
-  sandbox?: Sandbox
-  /** `new`: start a fresh codex session even when the name is taken. */
-  fresh?: boolean
 }
 
 export type Options = {
@@ -48,26 +41,13 @@ export type RunSettings = {
   approvalsReviewer?: 'user' | 'auto_review'
 }
 
-const SANDBOXES: readonly string[] = ['read-only', 'workspace-write', 'danger-full-access']
 const DIRECTIVE = /^\s*@codex\b([^\n]*)(?:\n|$)/
 
 /** Reads a leading `@codex key=value ...` line off a prompt. */
 export function parseDirective(text: string): { directive: Directive; body: string } {
-  const match = DIRECTIVE.exec(text)
-  if (!match) return { directive: {}, body: text }
-  const directive: Directive = {}
-  for (const token of (match[1] ?? '').trim().split(/\s+/).filter(Boolean)) {
-    const [rawKey = '', ...rest] = token.split('=')
-    const key = rawKey.toLowerCase()
-    const value = rest.join('=')
-    if (key === 'new' && value === '') directive.fresh = true
-    else if (key === 'model' && value) directive.model = value
-    else if (key === 'name' && value) directive.name = value
-    else if (key === 'effort' && (EFFORTS as readonly string[]).includes(value)) directive.effort = value as Effort
-    else if (key === 'fast' && /^(on|off|true|false)$/.test(value)) directive.fast = value === 'on' || value === 'true'
-    else if (key === 'sandbox' && SANDBOXES.includes(value)) directive.sandbox = value as Sandbox
-  }
-  return { directive, body: text.slice(match[0].length).replace(/^\s*\n/, '') }
+  return parseDirectiveLine<Effort, Sandbox, Directive>(text, DIRECTIVE, EFFORTS, SANDBOXES, (key, value, directive) => {
+    if (key === 'fast' && /^(on|off|true|false)$/.test(value)) directive.fast = value === 'on' || value === 'true'
+  })
 }
 
 /** Sandbox and approval that follow Claude's permission mode, as a subagent's do. */
@@ -96,19 +76,13 @@ export function resolveSettings(input: {
   permissionMode?: string
 }): RunSettings {
   const { options, directive, agentEffort, permissionMode } = input
-  const settings: RunSettings = {}
-
-  if (directive.model) settings.model = directive.model
-  else if (isSet(options.model)) settings.defaultModel = options.model!.trim()
-
-  // "lower" and "higher" step from the default: the options', else codex's.
-  if (isSet(options.effort) && (EFFORTS as readonly string[]).includes(options.effort!)) {
-    settings.defaultEffort = options.effort as Effort
-  }
-  if (directive.effort) settings.effort = directive.effort
-  else if (agentEffort === 'lower') settings.effortStep = -1
-  else if (agentEffort === 'higher') settings.effortStep = 1
-  else if (agentEffort && (EFFORTS as readonly string[]).includes(agentEffort)) settings.effort = agentEffort as Effort
+  const settings: RunSettings = resolveModelAndEffort(EFFORTS, {
+    defaultModel: options.model,
+    defaultEffort: options.effort,
+    directiveModel: directive.model,
+    directiveEffort: directive.effort,
+    agentEffort,
+  })
 
   const fast = directive.fast ?? (options.fast === 'on' ? true : options.fast === 'off' ? false : undefined)
   if (fast !== undefined) settings.serviceTier = fast ? 'priority' : 'default'
@@ -116,7 +90,7 @@ export function resolveSettings(input: {
   const followed = followClaude(permissionMode)
   const sandboxOption = options.sandbox ?? 'follow-claude'
   if (sandboxOption === 'follow-claude') settings.sandbox = followed.sandbox
-  else if (SANDBOXES.includes(sandboxOption)) settings.sandbox = sandboxOption as Sandbox
+  else if ((SANDBOXES as readonly string[]).includes(sandboxOption)) settings.sandbox = sandboxOption as Sandbox
   // The directive may only tighten the sandbox the user's settings allow.
   const ceiling = settings.sandbox ? SANDBOXES.indexOf(settings.sandbox) : 0
   if (directive.sandbox && SANDBOXES.indexOf(directive.sandbox) <= ceiling) settings.sandbox = directive.sandbox

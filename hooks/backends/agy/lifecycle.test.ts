@@ -27,7 +27,7 @@ function deferred() {
 function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, files?: Map<string, string>, fileApi: 'full' | 'no-rename' | 'no-remove' = 'full') {
   const handlers = new Map<string, (...args: any[]) => any>()
   register(((name: string, ...args: any[]) => {
-    handlers.set(name, args.at(-1))
+    handlers.set(name === 'command.run' ? args[0].command : name, args.at(-1))
     return { catch() {} }
   }) as Parameters<typeof register>[0], {})
 
@@ -35,11 +35,12 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, 
   const finish = new Map<string, ReturnType<typeof deferred>>()
   const initializations = new Map<string, { entered: ReturnType<typeof deferred>; finish: ReturnType<typeof deferred> }>()
   const exits = new Map<string, { entered: ReturnType<typeof deferred>; finish: ReturnType<typeof deferred> }>()
+  const reportSaves = new Map<string, { entered: ReturnType<typeof deferred>; finish: ReturnType<typeof deferred> }>()
   const rows = new Map<string, Row[]>()
   const apiRows = new Map<string, ApiMessage[]>()
   const history: (number | undefined)[] = []
   const historyFailures = new Set<string>()
-  const outboundCalls = new Set<string>()
+  const outboundCalls = new Map<string, 'patch' | 'command'>()
   const toolResults: unknown[] = []
   const sessions = new Map<string, string>()
   const requests: Request[] = []
@@ -53,6 +54,7 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, 
   const fileReads: string[] = []
   const fileWrites: string[] = []
   const listed = new Map<string, { type: string; id: string; description: string; cwd: string }>()
+  const agentList = { calls: 0, entered: deferred(), wait: undefined as Promise<void> | undefined }
   const spawnClock = { calls: 0, entered: deferred(), wait: undefined as Promise<void> | undefined }
   const steps = new Map<string, number>()
   const questions = new Map<string, {
@@ -62,7 +64,14 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, 
   const host = (agent: string) => ({
     plugin: { name: 'cc-subagent-bridge', root: '.' },
     env: { get: async () => undefined },
-    agent: { list: async () => [...listed.values()] },
+    agent: { list: async () => {
+      agentList.calls++
+      const snapshot = [...listed.values()]
+      const wait = agentList.wait
+      agentList.entered.resolve()
+      await wait
+      return snapshot
+    } },
     clock: { sleep: async () => {
       spawnClock.calls++
       spawnClock.entered.resolve()
@@ -88,6 +97,12 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, 
         return store.get(key)
       },
       set: async (key: string, value: { report?: string }) => {
+        const saving = value.report && reportSaves.get(agent)
+        if (saving) {
+          reportSaves.delete(agent)
+          saving.entered.resolve()
+          await saving.finish.promise
+        }
         if (storeFailures.full) throw new Error('Store limit exceeded')
         if (value.report ? storeFailures.report : storeFailures.metadata) throw new Error('Cannot write store')
         storeWrites.push(value)
@@ -165,10 +180,19 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, 
           const saved = store.get(`agent:${agent}`) as { threadId?: string; sessionName?: string } | undefined
           const name = request.name ?? (saved?.threadId === id ? saved.sessionName : undefined)
           yield chunk({ type: 'thread', threadId: id, name, sandbox: request.sandbox, permission: request.permission })
-          if (outboundCalls.delete(agent)) {
+          const outbound = outboundCalls.get(agent)
+          outboundCalls.delete(agent)
+          if (outbound) {
             const message = chunk({ type: 'call', callId: 'backend-call', tool: 'send_message', arguments: { message: 'Progress.' } })
-            const files = ['one', 'two'].map(path => ({ path, kind: 'add', diff: 'Edited', movePath: null }))
-            yield { ...message, text: message.text + chunk({ type: 'patch', status: 'completed', changes: files }).text }
+            if (outbound === 'command') {
+              const command = { id: 'backend-command', command: 'Check settings' }
+              yield { ...message, text: message.text + chunk({ type: 'command-start', ...command }).text }
+              expect(toolResults).toEqual([{ callId: 'backend-call', text: 'Delivered', isError: false }])
+              yield chunk({ type: 'command', ...command, status: 'completed', exitCode: 0, output: 'Answered' })
+            } else {
+              const files = ['one', 'two'].map(path => ({ path, kind: 'add', diff: 'Edited', movePath: null }))
+              yield { ...message, text: message.text + chunk({ type: 'patch', status: 'completed', changes: files }).text }
+            }
           }
           const stepCount = steps.get(agent) ?? 0
           steps.delete(agent)
@@ -202,8 +226,8 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, 
     },
   }) as unknown as $
 
-  const step = async (agent: string, signal = new AbortController().signal) => {
-    const next = Object.assign(() => {}, { signal })
+  const step = async (agent: string, signal = new AbortController().signal, fallback?: () => AsyncGenerator<unknown>) => {
+    const next = Object.assign(fallback ?? (async function* () {}), { signal })
     const chunks = []
     for await (const chunk of handlers.get('turn.step')!(host(agent), { agentId: agent, turnId: agent, index: 0 }, next)) chunks.push(chunk)
     return chunks
@@ -231,6 +255,7 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, 
     fileReads,
     fileWrites,
     listed,
+    agentList,
     spawnClock,
     steer,
     final,
@@ -249,11 +274,14 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, 
         },
       ])
     },
-    async spawn(agent: string, prompt: string, cwd = '/repo', permissionMode = 'default') {
+    async spawn(agent: string, prompt: string, cwd = '/repo', permissionMode = 'default', resume?: string, subagentType = 'cc-subagent-bridge:agy', actualType = subagentType) {
       rows.set(agent, [row('user', prompt)])
       await handlers.get('agent.spawn')!(host(agent), {
-        subagentType: 'cc-subagent-bridge:agy', description: agent, permissionMode, cwd,
-      }, async () => ({ agentId: agent }))
+        subagentType, description: agent, permissionMode, cwd, resume,
+      }, async () => {
+        listed.set(agent, { type: actualType, id: agent, description: agent, cwd })
+        return { agentId: agent }
+      })
     },
     hold(agent: string) {
       const ready = deferred()
@@ -264,6 +292,7 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, 
     },
     holdInitialization: (agent: string) => pause(initializations, agent),
     holdExit: (agent: string) => pause(exits, agent),
+    holdReportSave: (agent: string) => pause(reportSaves, agent),
     followUp(agent: string, prompt: string) {
       rows.set(agent, [row('assistant', 'Prior result'), row('user', prompt)])
     },
@@ -274,13 +303,22 @@ function bridge(store = new Map<string, unknown>(), rejectHistoryRange = false, 
     send(agent: string, text: string) {
       return handlers.get('session.send')!(host(agent), { to: agent, text }, () => ({ native: true }))
     },
-    mirroredWrite(agent: string, tool_use_id: string) {
+    mirroredWrite(agent: string, tool_use_id: string, agentId?: string) {
       const next = Object.assign(() => ({ native: true }), { signal: new AbortController().signal })
-      return handlers.get('tool.call')!(host(agent), { tool_use_id }, next)
+      return handlers.get('tool.call')!(host(agent), { tool_use_id, agentId }, next)
     },
-    stop(agentId?: string) {
-      const turnId = agentId ?? 'main'
+    stop(agentId?: string, turnId = agentId ?? 'main') {
       return handlers.get('turn.complete')!(host(turnId), { agentId, turnId, reason: 'aborted', isAborted: true }, () => {})
+    },
+    command(name: string, run?: $['process']['run'], args = '') {
+      const $ = host('main')
+      return handlers.get(name)!({
+        ...$,
+        env: { get: async () => '/config' },
+        settings: { read: async () => ({}) },
+        session: { cwd: async () => '/repo' },
+        process: { run },
+      }, { args })
     },
   }
 }
@@ -524,7 +562,7 @@ for (const rejectHistoryRange of [false, true]) {
 test('returns an outbound result followed by multiple other tools in the transcript', async () => {
   const host = bridge()
   await host.spawn('a', 'Summarize.')
-  host.outboundCalls.add('a')
+  host.outboundCalls.set('a', 'patch')
   const chunks = await host.step('a')
   const tools = chunks.filter(chunk => chunk.kind === 'tool')
   expect(tools.map(tool => tool.name)).toEqual(['SendMessage', 'Write', 'Write'])
@@ -532,10 +570,57 @@ test('returns an outbound result followed by multiple other tools in the transcr
   expect(JSON.parse(messageInput.json)).toMatchObject({ to: 'main', summary: 'Progress.' })
   host.rows.set('a', tools.flatMap(({ id, name }) => [
     { ...row('assistant', ''), toolUses: [{ tool_use_id: id, tool: name, input: {}, text: 'Delivered' }] },
-    { ...row('user', ''), toolResults: [{ tool_use_id: id, text: 'Delivered' }] },
+    { ...row('user', ''), toolResults: [{ tool_use_id: id, text: 'Separate result', isError: true }] },
   ]))
   expect(await host.turn('a')).toContain('Done')
   expect(host.toolResults).toEqual([{ callId: 'backend-call', text: 'Delivered', isError: false }])
+})
+
+test('posts the outbound result before exposing a command start from the same chunk', async () => {
+  const host = bridge()
+  await host.spawn('a', 'Summarize.')
+  host.outboundCalls.set('a', 'command')
+  const tools = (await host.step('a')).filter(chunk => chunk.kind === 'tool')
+  expect(tools.map(tool => tool.name)).toEqual(['SendMessage'])
+  const id = tools[0].id
+  host.rows.set('a', [
+    { ...row('assistant', ''), toolUses: [{ tool_use_id: id, tool: 'SendMessage', input: {} }] },
+    { ...row('user', ''), toolResults: [{ tool_use_id: id, text: 'Delivered' }] },
+  ])
+  const command = (await host.step('a')).find(chunk => chunk.kind === 'tool')
+  expect(command?.name).toBe('Bash')
+  expect(await host.mirroredWrite('a', command.id)).toMatchObject({ result: { stdout: 'Answered' } })
+  expect(await host.turn('a')).toContain('Done')
+})
+
+test('reports failed helper queries separately from empty session lists', async () => {
+  const host = bridge()
+  const complete = { isStdoutTruncated: false, isStderrTruncated: false }
+  const failed = async () => ({ ...complete, exitCode: 7, stdout: '', stderr: 'Startup failed' })
+  expect(await host.command('codex', failed)).toEqual({ text: 'codex: status helper exited with code 7\nStartup failed', exitCode: 1 })
+  expect(await host.command('codex', async () => ({ ...complete, exitCode: 0, stdout: 'bad JSON', stderr: '' })))
+    .toEqual({ text: 'codex: status helper returned invalid JSONL', exitCode: 1 })
+  expect(await host.command('codex', async () => ({ ...complete, exitCode: 1, stdout: '{"type":"error","message":"Backend failed"}', stderr: '' })))
+    .toEqual({ text: 'codex: Backend failed', exitCode: 1 })
+  const agy = await host.command('agy', async (_argv, options) => JSON.parse(options!.stdin!).op === 'list'
+    ? failed()
+    : { ...complete, exitCode: 0, stdout: '{"type":"usage","text":"Quota available"}', stderr: '' })
+  expect(agy.text).toContain('sessions unavailable')
+  expect(agy.text).toContain('Quota available')
+})
+
+test('reports order errors without replacing missing or malformed settings', async () => {
+  const files = new Map<string, string>()
+  const host = bridge(undefined, false, files)
+  expect(await host.command('codex', undefined, 'order')).toMatchObject({
+    text: expect.stringContaining('ENOENT'), exitCode: 1,
+  })
+  files.set('/config/settings.json', '{')
+  expect(await host.command('agy', undefined, 'order')).toMatchObject({
+    text: expect.stringContaining('agy: '), exitCode: 1,
+  })
+  expect(files.get('/config/settings.json')).toBe('{')
+  expect(host.fileWrites).toEqual([])
 })
 
 test('an active helper releases the named session after a history read fails', async () => {
@@ -574,6 +659,41 @@ test('a steer still awaiting its response when the helper ends is carried to the
   expect(await running).toContain('Done')
   expect(host.requests.map(({ input }) => input)).toEqual(['Summarize.', 'Add a detail.'])
 })
+
+for (const duringSave of [true, false]) {
+  test(`a late steer acknowledgement stays unconfirmed when a failed report is ${duringSave ? 'saving' : 'saved'}`, async () => {
+    const host = bridge()
+    await host.spawn('a', 'Summarize.')
+    const hold = host.hold('a')
+    const save = host.holdReportSave('a')
+    const running = host.turn('a')
+    await hold.ready
+    const request = deferred()
+    const reply = deferred()
+    host.steer.set('a', async () => {
+      request.resolve()
+      await reply.promise
+      return { status: 202 }
+    })
+    const late = host.send('a', 'Add a detail.')
+    await request.promise
+    host.final.set('a', { status: 'failed', halt: true, error: 'Rate limited' })
+    hold.finish()
+    await save.ready
+    try {
+      if (!duringSave) {
+        save.finish()
+        await running
+      }
+      reply.resolve()
+      expect(await late).toMatchObject({ isDelivered: false, reason: expect.stringContaining('may have received') })
+    } finally {
+      save.finish()
+    }
+    expect(await running).toContain('1 message(s) from Claude have unconfirmed delivery')
+    expect(host.requests.length).toBe(1)
+  })
+}
 
 test('helper deferred instructions precede Core deferred instructions, and unknown delivery stays out of both queues', async () => {
   const host = bridge()
@@ -680,6 +800,25 @@ test('TaskStop clears unconsumed mirrored results while keeping late tools from 
 test('SendMessage to main uses native routing without looking up any agent', async () => {
   const host = bridge()
   expect(await host.send('main', 'A question for the coordinator.')).toEqual({ native: true })
+})
+
+test('an abort before the first model step returns subsequent messages to native routing', async () => {
+  const host = bridge()
+  await host.spawn('a', 'Summarize.')
+  expect(await host.send('a', 'Queued before the abort.')).toEqual({ isDelivered: true })
+  await host.stop('a')
+  expect(await host.send('a', 'Resume through Claude.')).toEqual({ native: true })
+  expect(host.requests).toEqual([])
+})
+
+test('an agent resumed after a completed turn can stop before its next model step', async () => {
+  const host = bridge()
+  await host.spawn('a', 'Summarize.')
+  await host.turn('a')
+  await host.spawn('a', 'Continue.', '/repo', 'default', 'a')
+  await host.stop('a', 'next-turn')
+  expect(await host.send('a', 'Resume through Claude.')).toEqual({ native: true })
+  expect(host.requests.length).toBe(1)
 })
 
 test('a report write failure still delivers a completed turn after its restrictive settings were saved', async () => {
@@ -836,7 +975,11 @@ test('a question whose SendMessage fails is declined so the helper can continue'
   await host.spawn('a', 'Summarize.')
   host.ask('a', 'q2', 'Which version?', 'Choose a version')
   const chunks = await host.step('a')
-  host.toolResult('a', chunks.find(chunk => chunk.kind === 'tool').id, true)
+  const id = chunks.find(chunk => chunk.kind === 'tool').id
+  host.rows.set('a', [
+    { ...row('assistant', ''), toolUses: [{ tool_use_id: id, tool: 'SendMessage', input: {} }] },
+    { ...row('user', ''), toolResults: [{ tool_use_id: id, text: 'Could not deliver', isError: true }] },
+  ])
   expect(await host.turn('a')).toContain('Done')
   expect(host.answers).toEqual([{ questionId: 'q2', answer: null }])
 })
@@ -849,4 +992,88 @@ test('TaskStop makes a question answer stale without delivering it as a follow-u
   await host.stop('a')
   expect(await host.send('a', '@bridge-answer q3\n{"choice":"existing"}')).toMatchObject({ isDelivered: false })
   expect(host.answers).toEqual([])
+})
+
+test('a native spawn uses one agent lookup and wakes steps already waiting for it', async () => {
+  const host = bridge()
+  await host.spawn('explore-1', 'Find files.', '/repo', 'default', undefined, 'Explore')
+  const stepChunks = await host.step('explore-1', undefined, async function* () {
+    yield { kind: 'text', index: 0, text: 'native-step' }
+  })
+  expect(stepChunks).toEqual([{ kind: 'text', index: 0, text: 'native-step' }])
+  expect(await host.mirroredWrite('explore-1', 'toolu_native_1', 'explore-1')).toEqual({ native: true })
+  expect(host.agentList.calls).toBe(1)
+  expect(host.spawnClock.calls).toBe(0)
+
+  const racing = bridge()
+  racing.spawnClock.wait = deferred().promise
+  const waitingStep = racing.step('explore-2', undefined, async function* () {
+    yield { kind: 'text', index: 0, text: 'raced-native-step' }
+  })
+  await racing.spawnClock.entered.promise
+  await racing.spawn('explore-2', 'Inspect.', '/repo', 'default', undefined, 'Plan')
+  expect(await waitingStep).toEqual([{ kind: 'text', index: 0, text: 'raced-native-step' }])
+  expect(racing.agentList.calls).toBe(2)
+  expect(racing.spawnClock.calls).toBe(1)
+})
+
+test('a native spawn can settle while the first step is reading a stale agent list', async () => {
+  const host = bridge()
+  const listing = deferred()
+  host.agentList.wait = listing.promise
+  const step = host.step('explore', undefined, async function* () {
+    yield { kind: 'text', index: 0, text: 'Native step' }
+  })
+  await host.agentList.entered.promise
+  host.agentList.wait = undefined
+  await host.spawn('explore', 'Inspect.', '/repo', 'default', undefined, 'Explore')
+  listing.resolve()
+  expect(await step).toMatchObject([{ text: 'Native step' }])
+  expect(host.spawnClock.calls).toBe(0)
+})
+
+test('spawn routing uses the registered agent type after another hook rewrites it', async () => {
+  const host = bridge()
+  const listing = deferred()
+  host.agentList.wait = listing.promise
+  const spawning = host.spawn('a', 'Inspect.', '/repo', 'plan', undefined, 'Explore', 'cc-subagent-bridge:agy')
+  await host.agentList.entered.promise
+  const sent = host.send('a', 'Check docs too.')
+  listing.resolve()
+  await spawning
+  expect(await sent).toEqual({ isDelivered: true })
+  expect(await host.turn('a')).toContain('Done')
+  expect(host.requests[0]).toMatchObject({ input: 'Inspect.\n\nCheck docs too.', sandbox: 'read-only' })
+
+  await host.spawn('explore', 'Inspect.', '/repo', 'default', undefined, 'cc-subagent-bridge:agy', 'Explore')
+  expect(await host.step('explore', undefined, async function* () {
+    yield { kind: 'text', index: 0, text: 'Native step' }
+  })).toMatchObject([{ text: 'Native step' }])
+  expect(host.requests.length).toBe(1)
+})
+
+test('TaskStop during spawn registration leaves no active bridge queue', async () => {
+  const host = bridge()
+  const listing = deferred()
+  host.agentList.wait = listing.promise
+  const spawning = host.spawn('a', 'Inspect.')
+  await host.agentList.entered.promise
+  const stopping = host.stop('a')
+  listing.resolve()
+  await Promise.all([spawning, stopping])
+  expect(await host.send('a', 'Resume through Claude.')).toEqual({ native: true })
+  expect(host.requests).toEqual([])
+})
+
+test('session.send skips agent.list when no bridged agent is live while still handling @bridge-answer', async () => {
+  const host = bridge()
+  expect(await host.send('explore-1', 'Normal subagent message')).toEqual({ native: true })
+  expect(host.agentList.calls).toBe(0)
+
+  await host.spawn('a', 'Summarize.')
+  await host.turn('a')
+  const priorLookups = host.agentList.calls
+  expect(await host.send('a', 'Follow-up after completion')).toEqual({ native: true })
+  expect(host.agentList.calls).toBe(priorLookups)
+  expect(await host.send('a', '@bridge-answer q1\n{}')).toMatchObject({ isDelivered: false })
 })

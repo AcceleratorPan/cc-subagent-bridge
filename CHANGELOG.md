@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-07
+
+### Fixed
+
+- Deliver backend message results before waiting on newly mirrored commands, including when Claude stores results in separate transcript rows.
+- Route subagents by their registered type when another mod changes the requested type. Return message routing to Claude when an agent stops during registration or before its first step.
+- Isolate each helper control socket in a private directory, close stalled HTTP connections, and finish cleanup before exiting on cancellation. Close the AGY MCP subprocess cleanly if its stdout pipe is lost.
+- Report late steer acknowledgements as unconfirmed when their run has already ended. Scope Codex session naming locks to the active Codex home, bound the wait for a busy lock, and release it when a naming request is interrupted.
+- Keep AGY's final quota or sign-in diagnostic on disconnect, limit the messaging permission exception to the bridge MCP tool, and report completed read-only mutations without diffs.
+- Show failed backend status queries, unavailable AGY session lists and plugin-order write errors in the slash commands. Run both Node helper suites in CI.
+
 ## [0.4.0] - 2026-12-06
 
 ### Breaking
@@ -91,7 +102,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Reports are delivered with or without SubagentHandback.
 - The `/codex` command, plugin settings in `/config`, and a marketplace manifest.
 
-[0.4.0]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/v0.3.0...HEAD
+[0.4.1]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/8bc42f1...cc-subagent-bridge--v0.4.1
+[0.4.0]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/v0.3.0...8bc42f1
 [0.3.0]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/812177b...v0.3.0
 [0.2.3]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/6fec4ed...812177b
 [0.2.2]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/e6d8d54...6fec4ed

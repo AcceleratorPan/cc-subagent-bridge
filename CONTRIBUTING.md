@@ -6,16 +6,16 @@ Thanks for helping improve cc-subagent-bridge. Bug reports, ideas and pull reque
 
 [Open an issue](https://github.com/AcceleratorPan/cc-subagent-bridge/issues/new/choose) using the bug report form. Please include:
 
-- the versions of Claude Code (`claude --version`), codex (`codex --version`), Node.js and the plugin;
-- what you asked Claude to do, and what happened instead;
-- the output of `/codex`;
+- the versions of Claude Code (`claude --version`), the affected backend (`codex --version` or `agy --version`), Node.js and the plugin
+- what you asked Claude to do and what happened
+- the output of `/codex` or `/agy`
 - if you can, a debug log (`claude --debug-file <path>`) with secrets removed.
 
 For security problems, do not open an issue; follow [SECURITY.md](SECURITY.md) instead.
 
 ## Setting up
 
-You need the same tools as a user: Claude Code 2.1.303 or later, codex CLI 0.163 or later (signed in), and Node.js 18 or later.
+Use the Claude Code, Node.js and backend versions listed in the [README](README.md#requirements). The automated tests use fixtures for both backends and require no backend sign-in.
 
 ```sh
 git clone https://github.com/AcceleratorPan/cc-subagent-bridge
@@ -25,7 +25,7 @@ claude --plugin-dir .
 
 If you also have the plugin installed from the marketplace, disable it while you work on a checkout, so that only one copy registers hooks.
 
-There is no build step and nothing to install. Claude Code runs the TypeScript hooks directly, and the helper in `bin/` is plain Node.js with no dependencies.
+Claude Code runs the TypeScript hooks directly. Both helpers in `bin/` use plain Node.js with no dependencies.
 
 ## Checks
 
@@ -34,15 +34,15 @@ Run these before you open a pull request. CI runs the same checks:
 ```sh
 claude plugin validate .
 claude plugin test .
-node --check bin/codex-agent.mjs
+node --test bin/agy/*.test.mjs test/*.test.mjs
 ```
 
-The unit tests live next to the code they test (`hooks/**/*.test.ts`). Put backend-agnostic logic in `hooks/core/`, backend-specific logic in `hooks/backends/<id>/`, and keep `hooks/register.ts` to wiring.
+Hook unit tests live in `hooks/`, AGY helper unit tests in `bin/agy/`, and helper integration tests for both backends in `test/`. Put backend-agnostic hook logic in `hooks/core/`, backend-specific logic in `hooks/backends/<id>/`, and keep `hooks/register.ts` to wiring.
 
-The tests cannot cover the parts that talk to a real Claude Code session and a real `codex app-server`. For changes there, also try it by hand in a scratch directory:
+For changes to host or backend integration, try the affected backend in a scratch directory with a signed-in CLI.
 
-1. Start `claude --plugin-dir <checkout>` and ask Claude to run a codex subagent on a small task, in the background.
-2. While it runs, send it a message with SendMessage, and check that codex picks it up.
+1. Start `claude --plugin-dir <checkout>` and ask Claude to run a Codex or AGY subagent on a small task in the background.
+2. While it runs, send it a message with SendMessage and check delivery according to the backend's steer mode.
 3. Check that the commands and file changes show as Bash / Edit / Write calls, and that the report comes back with its `[cc-subagent-bridge]` line.
 4. Start another one and stop it with TaskStop.
 
@@ -60,7 +60,7 @@ Say in the pull request what you tried.
 
 The maintainer cuts releases:
 
-1. Bump `version` in `.claude-plugin/plugin.json` and `VERSION` in `bin/codex-agent.mjs`.
+1. Bump `version` in `.claude-plugin/plugin.json`, `VERSION` in `bin/codex-agent.mjs` and `bin/agy-agent.mjs`, and `serverInfo.version` in `bin/agy/mcp-bridge-server.mjs`.
 2. Move the changelog entries under the new version.
 3. After merging, tag the release with `claude plugin tag --push`, which creates `cc-subagent-bridge--v<version>`, and publish a GitHub release from the tag.
 

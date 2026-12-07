@@ -34,9 +34,10 @@ export class Runner {
       return
     }
     this.buffer += piece.text
-    for (let nl = this.buffer.indexOf('\n'); nl >= 0; nl = this.buffer.indexOf('\n')) {
-      const line = this.buffer.slice(0, nl)
-      this.buffer = this.buffer.slice(nl + 1)
+    let start = 0
+    for (let nl = this.buffer.indexOf('\n'); nl >= 0; nl = this.buffer.indexOf('\n', start)) {
+      const line = this.buffer.slice(start, nl)
+      start = nl + 1
       let event: HelperEvent
       try {
         event = JSON.parse(line)
@@ -50,13 +51,14 @@ export class Runner {
         this.queue.push(event)
       }
     }
+    if (start > 0) this.buffer = this.buffer.slice(start)
   }
 
   private async pull(signal: AbortSignal) {
+    if (signal.aborted) throw new Error('aborted')
     let onAbort: () => void = () => undefined
     const aborted = new Promise<never>((_, reject) => {
       onAbort = () => reject(new Error('aborted'))
-      if (signal.aborted) reject(new Error('aborted'))
       signal.addEventListener('abort', onAbort, { once: true })
     })
     aborted.catch(() => undefined)
@@ -118,10 +120,11 @@ export class Runner {
 }
 
 export async function controlSocket($: $): Promise<string> {
-  const runtime = (await $.env.get('XDG_RUNTIME_DIR')) || '/tmp'
-  // A finished helper can still be unlinking its socket as the next helper starts.
-  const name = crypto.randomUUID().slice(0, 18)
-  return `${runtime}/${$.plugin.name}/${name}.sock`
+  const runtime = await $.env.get('XDG_RUNTIME_DIR')
+  const suffix = `/ccsb-${crypto.randomUUID()}/ctl.sock`
+  // macOS reserves one byte of its 104-byte socket path for the terminator.
+  const candidate = `${runtime}${suffix}`
+  return runtime && new TextEncoder().encode(candidate).length <= 103 ? candidate : `/tmp${suffix}`
 }
 
 export function helperArgv($: $, adapter: Pick<BackendAdapter, 'helperPath'>): string[] {

@@ -69,7 +69,7 @@ function postSocket(socketPath, route, body, splitText) {
 
 async function runQuestionScenario(scenario, onQuestion, resume = false) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-question-'))
-  const controlSocket = path.join(cwd, 'ctl.sock')
+  const controlSocket = path.join(cwd, 's', 'ctl.sock')
   const questions = []
   try {
     const request = { op: 'run', cwd, codexPath: FAKE_CODEX, input: 'Report.' }
@@ -92,13 +92,19 @@ async function runQuestionScenario(scenario, onQuestion, resume = false) {
 describe('codex-agent helper integration', () => {
   it('keeps a reconnecting turn steerable and reports a lost app-server transport promptly', async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-connection-'))
-    const controlSocket = path.join(cwd, 'ctl.sock')
+    const controlSocket = path.join(cwd, 's', 'ctl.sock')
     const pidFile = path.join(cwd, 'pid')
     const request = { op: 'run', cwd, codexPath: FAKE_CODEX, controlSocket, input: 'Check connection.' }
     const env = { FAKE_CODEX_STATE: path.join(cwd, 'state.json') }
+    let partial
     try {
       const restored = await runCodexHelper(request, { ...env, FAKE_CODEX_CONNECTION: 'reconnecting' }, 3000, async event => {
         if (event.type === 'note' && event.text.includes('reconnecting')) {
+          assert.equal(fs.statSync(path.dirname(controlSocket)).mode & 0o777, 0o700)
+          assert.equal(fs.statSync(controlSocket).mode & 0o777, 0o600)
+          partial = http.request({ socketPath: controlSocket, path: '/steer', method: 'POST', headers: { 'content-length': 128 } })
+          partial.on('error', () => {})
+          await new Promise(resolve => partial.write('{', resolve))
           assert.equal(await postSocket(controlSocket, '/steer', { text: 'Still here' }), 200)
         }
       })
@@ -109,9 +115,10 @@ describe('codex-agent helper integration', () => {
       const lost = await runCodexHelper(request, { ...env, FAKE_CODEX_CONNECTION: 'close-stdout', FAKE_CODEX_STUBBORN_PID: pidFile }, 3000)
       assert.equal(lost.code, 1)
       assert.match(lost.events.find(event => event.type === 'error').message, /closed stdout unexpectedly/)
-      assert.equal(fs.existsSync(controlSocket), false)
+      assert.equal(fs.existsSync(path.dirname(controlSocket)), false)
       assert.throws(() => process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 0), { code: 'ESRCH' })
     } finally {
+      partial?.destroy()
       if (fs.existsSync(pidFile)) {
         try { process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 'SIGKILL') } catch {}
       }
@@ -119,9 +126,23 @@ describe('codex-agent helper integration', () => {
     }
   })
 
+  it('leaves an existing control directory alone on startup failure', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-control-'))
+    try {
+      const controlSocket = path.join(cwd, 'ctl.sock')
+      const result = await runCodexHelper({ op: 'run', cwd, codexPath: FAKE_CODEX, controlSocket, input: 'Check startup.' })
+      assert.equal(result.code, 1)
+      assert.match(result.events.find(event => event.type === 'error')?.message, /EEXIST/)
+      assert.equal(result.events.some(event => event.type === 'ready'), false)
+      assert.equal(fs.existsSync(cwd), true)
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
   it('reports the final exit diagnostic and settles a write to a closed app-server stdin', async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-pipes-'))
-    const controlSocket = path.join(cwd, 'ctl.sock')
+    const controlSocket = path.join(cwd, 's', 'ctl.sock')
     const pidFile = path.join(cwd, 'pid')
     const request = { op: 'run', cwd, codexPath: FAKE_CODEX, controlSocket, input: 'Check pipes.' }
     const env = { FAKE_CODEX_STATE: path.join(cwd, 'state.json') }
@@ -149,7 +170,7 @@ describe('codex-agent helper integration', () => {
   for (const scenario of ['ordered', 'early-end', 'rejected', 'unknown', 'start-rejected', 'remote-stop']) {
     it(`settles the startup steer FIFO when the turn is ${scenario}`, async () => {
       const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-steer-fifo-'))
-      const controlSocket = path.join(cwd, 'ctl.sock')
+      const controlSocket = path.join(cwd, 's', 'ctl.sock')
       const request = { op: 'run', cwd, codexPath: FAKE_CODEX, controlSocket, input: 'Original task.' }
       const env = { FAKE_CODEX_STATE: path.join(cwd, 'state.json'), FAKE_CODEX_STARTUP_STEER: scenario }
       const markers = { 'turn/start pending': 'A', 'turn/started sent': 'B', 'turn/steer pending A': 'C' }
@@ -194,7 +215,7 @@ describe('codex-agent helper integration', () => {
 
   it('fails fast with ENOENT (no startup race hang) when codexPath does not exist', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-enoent-'))
-    const socketPath = path.join(tmp, 'ctrl.sock')
+    const socketPath = path.join(tmp, 's', 'ctrl.sock')
     try {
       for (const op of ['run', 'list', 'config', 'status']) {
         const res = await runCodexHelper({
@@ -276,9 +297,49 @@ describe('codex-agent helper integration', () => {
     }
   })
 
+  it('bounds the wait for a name lock in the active Codex home', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-name-lock-'))
+    const lock = path.join(cwd, '.cc-subagent-bridge-names.lock')
+    try {
+      fs.mkdirSync(lock, { mode: 0o700 })
+      const result = await runCodexHelper(
+        { op: 'run', cwd, codexPath: FAKE_CODEX, name: 'claude-subagent-review', input: 'Report.' },
+        { FAKE_CODEX_HOME: cwd, FAKE_CODEX_STATE: path.join(cwd, 'state.json') },
+        15_000,
+      )
+      assert.equal(result.code, 1)
+      assert.match(result.events.find(event => event.type === 'error')?.message, /Timed out waiting for the Codex session name lock/)
+      assert.equal(fs.existsSync(lock), true)
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('releases the session name lock when stopped during a naming request', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-name-stop-'))
+    const lock = path.join(cwd, '.cc-subagent-bridge-names.lock')
+    const controlSocket = path.join(cwd, 's', 'ctl.sock')
+    try {
+      const result = await runCodexHelper(
+        { op: 'run', cwd, codexPath: FAKE_CODEX, name: 'claude-subagent-review', input: 'Report.', controlSocket },
+        { FAKE_CODEX_HOME: cwd, FAKE_CODEX_STATE: path.join(cwd, 'state.json'), FAKE_CODEX_CONNECTION: 'hang-naming' },
+        3000,
+        (event, child) => {
+          if (event.type !== 'note' || !event.text.includes('Naming pending')) return
+          assert.equal(fs.existsSync(lock), true)
+          child.kill('SIGTERM')
+        },
+      )
+      assert.equal(result.code, 130)
+      assert.equal(fs.existsSync(lock), false)
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
   it('streams Code Mode fallback, deduplicates a late native result, and keeps repeated runs', async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-rollout-'))
-    const controlSocket = path.join(cwd, 'ctl.sock')
+    const controlSocket = path.join(cwd, 's', 'ctl.sock')
     try {
       const res = await runCodexHelper(
         { op: 'run', cwd, codexPath: FAKE_CODEX, controlSocket, input: 'Test Code Mode.' },
@@ -377,22 +438,28 @@ describe('codex-agent helper integration', () => {
 
   it('cleans the control socket and stops a stubborn app-server on SIGTERM during a question', async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-int-signal-'))
-    const controlSocket = path.join(cwd, 'ctl.sock')
+    const controlSocket = path.join(cwd, 's', 'ctl.sock')
     const pidFile = path.join(cwd, 'pid')
+    let partial
     try {
       const res = await runCodexHelper(
         { op: 'run', cwd, codexPath: FAKE_CODEX, controlSocket, input: 'Report.' },
         { FAKE_CODEX_STATE: path.join(cwd, 'state.json'), FAKE_CODEX_QUESTIONS: 'resolve', FAKE_CODEX_STUBBORN_PID: pidFile },
         5000,
-        (event, child) => {
-          if (event.type === 'question') child.kill('SIGTERM')
+        async (event, child) => {
+          if (event.type !== 'question' || partial) return
+          partial = http.request({ socketPath: controlSocket, path: '/steer', method: 'POST', headers: { 'content-length': 128 } })
+          partial.on('error', () => {})
+          await new Promise(resolve => partial.write('{', resolve))
+          child.kill('SIGTERM')
         },
       )
       assert.equal(res.code, 130)
-      assert.equal(fs.existsSync(controlSocket), false)
+      assert.equal(fs.existsSync(path.dirname(controlSocket)), false)
       const pid = Number(fs.readFileSync(pidFile, 'utf8'))
       assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
     } finally {
+      partial?.destroy()
       if (fs.existsSync(pidFile)) {
         try { process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 'SIGKILL') } catch {}
       }

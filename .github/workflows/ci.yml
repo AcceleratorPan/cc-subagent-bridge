@@ -31,5 +31,5 @@ jobs:
       - name: Run the hook tests
         run: claude plugin test .
 
-      - name: Check the helper parses
-        run: node --check bin/codex-agent.mjs
+      - name: Run the Node helper tests
+        run: node --test bin/agy/*.test.mjs test/*.test.mjs

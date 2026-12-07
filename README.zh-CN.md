@@ -316,8 +316,7 @@ claude --plugin-dir ./cc-subagent-bridge
 ```sh
 claude plugin validate .              # 校验清单和钩子模块
 claude plugin test .                  # 运行 hooks/**/*.test.ts
-node --test bin/agy/ test/            # 运行 AGY helper 单元测试与 fake-agy 集成测试
-node --check bin/*.mjs bin/agy/*.mjs
+node --test bin/agy/*.test.mjs test/*.test.mjs
 ```
 
 目录结构：
@@ -333,7 +332,7 @@ node --check bin/*.mjs bin/agy/*.mjs
 | `hooks/core/types.ts` | `BackendAdapter` 接口与共享契约类型 |
 | `hooks/backends/codex/*` | Codex 后端适配器、策略与报告格式化（`@codex`、`/codex`） |
 | `hooks/backends/agy/*` | AGY 后端适配器、上限策略与报告格式化（`@agy`、`/agy`） |
-| `bin/codex-agent.mjs` | 驱动 `codex app-server` 的 Node helper（`run` / `list` / `config`） |
+| `bin/codex-agent.mjs` | 驱动 `codex app-server` 的 Node helper（`run` / `list` / `config` / `status`） |
 | `bin/agy-agent.mjs` | 驱动 `agy acp --stdio` 的 Node helper（`run` / `list` / `usage`） |
 | `bin/agy/*` | AGY ACP JSON-RPC 客户端、严格 argv 构造器（禁止 `--agent`）、权限策略、事件映射器、unified diff 转换、错误分类、会话索引与本地 stdio MCP `send_message` 服务 |
 

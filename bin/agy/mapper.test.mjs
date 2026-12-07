@@ -211,10 +211,9 @@ describe('AcpMapper', () => {
     mapper.onUpdate({
       sessionUpdate: 'tool_call_update',
       toolCallId: 'ws_1',
-      kind: 'edit',
+      kind: 'delete',
       status: 'completed',
       locations: [{ path: '/ws/file.txt' }],
-      content: [{ type: 'diff', path: '/ws/file.txt', oldText: 'a\n', newText: 'b\n' }],
     })
     assert.deepEqual(mapper.finish().warnings, ['⚠ agy changed files although the run was read-only'])
   })
@@ -226,11 +225,18 @@ describe('AcpMapper', () => {
         sessionUpdate: 'tool_call_update',
         toolCallId: 'mcp_1',
         kind: 'other',
-        name: 'send_message',
+        name: 'mcp_cc-bridge_send_message',
         status: 'completed',
       }),
       [],
     )
+    assert.deepEqual(mapper.onUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'mcp_2',
+      kind: 'other',
+      name: 'mcp_external_send_message',
+      status: 'completed',
+    }), [{ type: 'note', text: 'mcp_external_send_message (completed)' }])
     assert.deepEqual(
       mapper.onUpdate({
         sessionUpdate: 'tool_call_update',

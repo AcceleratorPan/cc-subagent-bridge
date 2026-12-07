@@ -80,7 +80,7 @@ describe('agy-agent helper integration (fake-agy)', () => {
   for (const scenario of ['elicitation-form', 'elicitation-agent-cancel', 'elicitation-interrupt', 'elicitation-completed']) {
     it(`bridges AGY form questions during ${scenario}`, { timeout: 10_000 }, async () => {
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-question-'))
-      const socketPath = path.join(tmp, 'bridge.sock')
+      const socketPath = path.join(tmp, 's', 'bridge.sock')
       const logFile = path.join(tmp, 'fake.jsonl')
       const answer = { q1: '2', q1_other: '保留蓝色。', features: ['a', 'b'] }
       let firstQuestionId
@@ -270,7 +270,7 @@ describe('agy-agent helper integration (fake-agy)', () => {
   it('stops startup configuration and refuses new outbound calls after cancellation', { timeout: 6000 }, async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cancel-config-'))
     const storePath = path.join(tmp, 'store.json')
-    const controlSocket = path.join(tmp, 'ctl.sock')
+    const controlSocket = path.join(tmp, 's', 'ctl.sock')
     const logFile = path.join(tmp, 'fake.jsonl')
     try {
       const res = await runHelper({
@@ -302,7 +302,7 @@ describe('agy-agent helper integration (fake-agy)', () => {
   it('claims session ownership before publishing a name or opening a known session', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-claim-'))
     const storePath = path.join(tmp, 'store.json')
-    const socket = path.join(tmp, 'ctl.sock')
+    const socket = path.join(tmp, 's', 'ctl.sock')
     const logFile = path.join(tmp, 'fake.jsonl')
     const request = {
       op: 'run', agyPath: FAKE_AGY, cwd: tmp, storePath, controlSocket: socket,
@@ -431,7 +431,7 @@ describe('agy-agent helper integration (fake-agy)', () => {
   it('returns 202 for /steer before prompt (merging into prompt) and 409 once prompt starts', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-steer-'))
     const storePath = path.join(tmp, 'store.json')
-    const socket = path.join(tmp, 'ctl.sock')
+    const socket = path.join(tmp, 's', 'ctl.sock')
     const logFile = path.join(tmp, 'fake.jsonl')
     try {
       const child = spawn(process.execPath, [HELPER], {
@@ -494,7 +494,7 @@ describe('agy-agent helper integration (fake-agy)', () => {
   it('supports interrupt-and-resend preemptive /steer when steerMode is configured', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-preempt-'))
     const storePath = path.join(tmp, 'store.json')
-    const socket = path.join(tmp, 'ctrl.sock')
+    const socket = path.join(tmp, 's', 'ctrl.sock')
     const logFile = path.join(tmp, 'fake.jsonl')
     try {
       const child = spawn(process.execPath, [HELPER], {
@@ -558,7 +558,7 @@ describe('agy-agent helper integration (fake-agy)', () => {
   for (const scenario of ['steer-cap', 'steer-complete-race']) {
     it(`delivers accepted redirects with ${scenario}`, async () => {
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-redirect-'))
-      const socket = path.join(tmp, 'ctrl.sock')
+      const socket = path.join(tmp, 's', 'ctrl.sock')
       const logFile = path.join(tmp, 'fake.jsonl')
       const replies = []
       let redirects = 0
@@ -599,7 +599,7 @@ describe('agy-agent helper integration (fake-agy)', () => {
   for (const scenario of ['startup-error', 'preempt-old-error', 'preempt-new-error']) {
     it(`reports the disposition of accepted messages after ${scenario}`, async () => {
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-steer-failure-'))
-      const socket = path.join(tmp, 'ctrl.sock')
+      const socket = path.join(tmp, 's', 'ctrl.sock')
       const logFile = path.join(tmp, 'fake.jsonl')
       const startup = scenario === 'startup-error'
       const resubmitted = scenario === 'preempt-new-error'
@@ -627,24 +627,31 @@ describe('agy-agent helper integration (fake-agy)', () => {
     it(`returns interrupted and reaps ${scenario} within six seconds of SIGTERM`, async () => {
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-sig-'))
       const logFile = path.join(tmp, 'fake.jsonl')
+      const controlSocket = path.join(tmp, 's', 'ctl.sock')
       let stoppedAt
+      let partial
       try {
         const res = await runHelper(
-          { op: 'run', agyPath: FAKE_AGY, cwd: tmp, storePath: path.join(tmp, 'store.json'), input: 'Wait.' },
+          { op: 'run', agyPath: FAKE_AGY, cwd: tmp, storePath: path.join(tmp, 'store.json'), controlSocket, input: 'Wait.' },
           { FAKE_AGY_SCENARIO: scenario, FAKE_AGY_LOG: logFile },
-          (event, child) => {
+          async (event, child) => {
             if (event.type !== 'command-start') return
+            partial = http.request({ socketPath: controlSocket, path: '/steer', method: 'POST', headers: { 'content-length': 128 } })
+            partial.on('error', () => {})
+            await new Promise(resolve => partial.write('{', resolve))
             stoppedAt = performance.now()
             child.kill('SIGTERM')
           },
         )
         assert.ok(performance.now() - stoppedAt < 6000)
         assert.equal(res.code, 130)
+        assert.equal(fs.existsSync(path.dirname(controlSocket)), false)
         assert.equal(res.events.find(e => e.type === 'final')?.status, 'interrupted')
         const logs = readFakeLogs(logFile)
         assert.ok(logs.some(l => l.method === 'session/cancel'))
         assert.throws(() => process.kill(logs.find(l => l.event === 'start').pid, 0), { code: 'ESRCH' })
       } finally {
+        partial?.destroy()
         fs.rmSync(tmp, { recursive: true, force: true })
       }
     })
@@ -753,7 +760,7 @@ describe('agy-agent helper integration (fake-agy)', () => {
 
   it('settles an outbound call when its HTTP caller disconnects', { timeout: 10_000 }, async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-disconnect-'))
-    const socketPath = path.join(tmp, 'ctrl.sock')
+    const socketPath = path.join(tmp, 's', 'ctrl.sock')
     let caller
     try {
       const res = await runHelper(
@@ -789,7 +796,7 @@ describe('agy-agent helper integration (fake-agy)', () => {
   it('forwards outbound send_message via local stdio MCP server and delivers /tool-result back to agy', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-int-mcp-'))
     const storePath = path.join(tmp, 'store.json')
-    const socketPath = path.join(tmp, 'ctrl.sock')
+    const socketPath = path.join(tmp, 's', 'ctrl.sock')
     const logFile = path.join(tmp, 'fake.jsonl')
     try {
       const child = spawn(process.execPath, [HELPER], {

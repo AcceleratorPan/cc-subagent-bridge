@@ -3,11 +3,21 @@
 export const HANDBACK = 'SubagentHandback'
 
 /** The rows `$.session.messages({ agentId })` returns, as far as they matter here. */
+type ToolResult = { text: string; isError?: boolean }
+
 export type Row = {
   role: 'user' | 'assistant'
   text: string
-  toolUses: readonly { tool_use_id: string; tool: string; input: Record<string, unknown>; text?: string; isError?: true }[]
-  toolResults?: readonly { tool_use_id: string; text: string }[]
+  toolUses: readonly { tool_use_id: string; tool: string; input: Record<string, unknown>; text?: string; isError?: boolean }[]
+  toolResults?: readonly (ToolResult & { tool_use_id: string })[]
+}
+
+export function toolResult(use: Row['toolUses'][number], rows: readonly Row[], after: number): ToolResult | undefined {
+  if (use.text !== undefined) return { text: use.text, isError: use.isError }
+  for (let i = after + 1; i < rows.length; i++) {
+    const result = rows[i]!.toolResults?.find(t => t.tool_use_id === use.tool_use_id)
+    if (result) return { text: result.text, isError: result.isError ?? use.isError }
+  }
 }
 
 /** The same conversation as the next request carries it (`as: 'api'`): reminders included. */
@@ -72,13 +82,7 @@ export function planStep(rows: readonly Row[], api: readonly ApiMessage[], known
   const nudged = rows.slice(last + 1).some(r => r.role === 'user' && ENGINE_NOTE.test(r.text))
   const handback = last >= 0 ? rows[last]!.toolUses.find(u => u.tool === HANDBACK) : undefined
   if (handback) {
-    const answer =
-      handback.text ??
-      rows
-        .slice(last + 1)
-        .flatMap(r => r.toolResults ?? [])
-        .find(t => t.tool_use_id === handback.tool_use_id)?.text ??
-      ''
+    const answer = toolResult(handback, rows, last)?.text ?? ''
     // No hand-back for this agent after all: its plain text is the report.
     if (/not active|No such tool/.test(answer)) return { kind: 'text', text: report }
     if (nudged) return { kind: 'deliver', report }

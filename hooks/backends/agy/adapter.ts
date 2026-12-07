@@ -1,5 +1,5 @@
 import type { BackendAdapter, CommandContext, RunContext, ThreadInfo } from '../../core/types'
-import { agentTools, runFields, runIntent } from '../shared'
+import { agentTools, fallbackPrompt, pluginOrderLine, runFields, runIntent, showOption } from '../shared'
 import {
   AGENT_NAME,
   type AgyRunSettings,
@@ -12,13 +12,8 @@ import {
 } from './policy'
 import { formatReport, threadIdFromReport } from './report'
 
-const FALLBACK_PROMPT =
-  'You stand in for a Google Antigravity (agy) agent served by the cc-subagent-bridge plugin, which failed to take over this turn. ' +
-  'Call no tool. Your whole report is: "cc-subagent-bridge error: the AGY bridge did not handle this turn; check that the plugin is loaded and that node and agy are on PATH."'
-
 function describeAgent(rawOptions: Record<string, unknown>): string {
   const options = rawOptions as Options
-  const show = (value: string | undefined, fallback: string) => (value && value !== 'inherit' ? value : fallback)
   const steerDesc =
     options.agySteer === 'interrupt-and-resend'
       ? 'SendMessage while it runs cancels the active agy turn and restarts it with your new instructions (`interrupt-and-resend`).'
@@ -32,7 +27,7 @@ function describeAgent(rawOptions: Record<string, unknown>): string {
     "The Agent tool's `effort` sets agy's reasoning effort; its `model` is ignored.",
     'Keep at most 5 agy subagents running at once (codex subagents count separately).',
     "If a report says agy's quota or rate limit is exhausted or agy is not signed in, do not retry: tell the user.",
-    `Defaults: model ${show(options.agyModel, "agy's own")}, effort ${show(options.agyEffort, "agy's own")}, sandbox ceiling ${show(options.agySandbox, 'follow-claude')}, approvals ceiling ${show(options.agyApproval, 'follow-claude')}.`,
+    `Defaults: model ${showOption(options.agyModel, "agy's own")}, effort ${showOption(options.agyEffort, "agy's own")}, sandbox ceiling ${showOption(options.agySandbox, 'follow-claude')}, approvals ceiling ${showOption(options.agyApproval, 'follow-claude')}.`,
   ].join(' ')
 }
 
@@ -50,7 +45,7 @@ export const agyBackend: BackendAdapter = {
   },
 
   describeAgent,
-  fallbackPrompt: () => FALLBACK_PROMPT,
+  fallbackPrompt: () => fallbackPrompt('a Google Antigravity (agy)', 'AGY', 'agy'),
 
   parseIntent: input => runIntent(parseDirective(input)),
 
@@ -96,15 +91,15 @@ export const agyBackend: BackendAdapter = {
     const options = ctx.options as Options
     const agyPath = options.agyPath || 'agy'
     const [listedEvents, usageEvents] = await Promise.all([
-      ctx.runHelper('list', { cwd: ctx.cwd }, 15_000).catch(() => []),
+      ctx.runHelper('list', { cwd: ctx.cwd }, 15_000).catch(() => null),
       ctx.runHelper('usage', { cwd: ctx.cwd, agyPath }, 25_000).catch(() => null),
     ])
-    const sessions = (listedEvents.find(e => e.type === 'sessions')?.data ?? []) as {
+    const sessions = listedEvents?.find(e => e.type === 'sessions')?.data as {
       sessionId: string
       name: string
       model: string | null
       updatedAt: number
-    }[]
+    }[] | undefined
     const usageText = usageEvents?.find(e => e.type === 'usage')?.text
     const option = (key: keyof Options, fallback = 'inherit') => options[key] || fallback
 
@@ -112,16 +107,14 @@ export const agyBackend: BackendAdapter = {
       'cc-subagent-bridge AGY settings (/config, conservative upper bounds on top of Claude permissionMode):',
       `  agyModel ${option('agyModel')} · agyEffort ${option('agyEffort')} · agySandbox ${option('agySandbox', 'follow-claude')} · agyApproval ${option('agyApproval', 'follow-claude')} · agySteer ${option('agySteer', 'queue')}`,
       `agy subagent sessions in ${ctx.cwd}:`,
-      ...(sessions.length
+      ...(sessions?.length
         ? sessions.map(s => `  ${s.name}  ${s.sessionId}  ${s.model ?? ''}  ${new Date(s.updatedAt * 1000).toLocaleString()}`)
-        : ['  (none yet)']),
+        : [sessions ? '  (none yet)' : '  sessions unavailable']),
       'agy usage:',
       ...(typeof usageText === 'string' && usageText.trim()
         ? usageText.trim().split('\n').map(l => `  ${l}`)
         : ['  usage unavailable']),
-      ctx.pluginsAfter.length === 0
-        ? 'Plugin order: cc-subagent-bridge comes last, so every mod sees agy tool calls.'
-        : `Plugin order: ${ctx.pluginsAfter.join(', ')} come after cc-subagent-bridge and see no agy tool calls; /agy order moves it last.`,
+      pluginOrderLine(ctx.pluginsAfter, 'agy', 'agy'),
     ]
     return { text: lines.join('\n') }
   },

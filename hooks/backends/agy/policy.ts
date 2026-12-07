@@ -1,24 +1,17 @@
 // Pure rules of the AGY backend: `@agy` directive, session names, and
 // ceiling-based sandbox/permission resolution.
 
-import { isSet } from '../shared'
-export { NAME_PREFIX, sessionName, slug } from '../shared'
+import { type BaseDirective, parseDirectiveLine, resolveModelAndEffort, SANDBOXES, type Sandbox } from '../shared'
+export { NAME_PREFIX, sessionName, slug, type Sandbox } from '../shared'
 
 export const AGENT_NAME = 'agy'
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const
 
 export type Effort = (typeof EFFORTS)[number]
-export type Sandbox = 'read-only' | 'workspace-write' | 'danger-full-access'
 export type Permission = 'read-only' | 'workspace-auto' | 'never-prompt'
 export type SteerMode = 'queue' | 'interrupt-and-resend'
 
-export type Directive = {
-  model?: string
-  name?: string
-  effort?: Effort
-  sandbox?: 'read-only' | 'workspace-write'
-  fresh?: boolean
-}
+export type Directive = BaseDirective<Effort, 'read-only' | 'workspace-write'>
 
 export type Options = {
   agyModel?: string
@@ -40,27 +33,13 @@ export type AgyRunSettings = {
   steerMode: SteerMode
 }
 
-const SANDBOX_ORDER: readonly Sandbox[] = ['read-only', 'workspace-write', 'danger-full-access']
 const PERMISSION_ORDER: readonly Permission[] = ['read-only', 'workspace-auto', 'never-prompt']
-const DIRECTIVE_SANDBOXES = new Set<string>(['read-only', 'workspace-write'])
+const DIRECTIVE_SANDBOXES = ['read-only', 'workspace-write'] as const
 const DIRECTIVE = /^\s*@agy\b([^\n]*)(?:\n|$)/
 
 /** Reads a leading `@agy key=value ...` line off a prompt. */
 export function parseDirective(text: string): { directive: Directive; body: string } {
-  const match = DIRECTIVE.exec(text)
-  if (!match) return { directive: {}, body: text }
-  const directive: Directive = {}
-  for (const token of (match[1] ?? '').trim().split(/\s+/).filter(Boolean)) {
-    const [rawKey = '', ...rest] = token.split('=')
-    const key = rawKey.toLowerCase()
-    const value = rest.join('=')
-    if (key === 'new' && value === '') directive.fresh = true
-    else if (key === 'model' && value) directive.model = value
-    else if (key === 'name' && value) directive.name = value
-    else if (key === 'effort' && (EFFORTS as readonly string[]).includes(value)) directive.effort = value as Effort
-    else if (key === 'sandbox' && DIRECTIVE_SANDBOXES.has(value)) directive.sandbox = value as 'read-only' | 'workspace-write'
-  }
-  return { directive, body: text.slice(match[0].length).replace(/^\s*\n/, '') }
+  return parseDirectiveLine(text, DIRECTIVE, EFFORTS, DIRECTIVE_SANDBOXES)
 }
 
 
@@ -111,10 +90,10 @@ export function resolveSettings(input: {
   const { options, directive, agentEffort, permissionMode, previousSettings } = input
   const base = baselineFor(permissionMode)
   const optSandbox =
-    options.agySandbox && (SANDBOX_ORDER as readonly string[]).includes(options.agySandbox)
+    options.agySandbox && (SANDBOXES as readonly string[]).includes(options.agySandbox)
       ? (options.agySandbox as Sandbox)
       : undefined
-  const sandbox = minOrdered(SANDBOX_ORDER, base.sandbox, optSandbox, directive.sandbox, previousSettings?.sandbox)
+  const sandbox = minOrdered(SANDBOXES, base.sandbox, optSandbox, directive.sandbox, previousSettings?.sandbox)
 
   const optApproval =
     options.agyApproval && (PERMISSION_ORDER as readonly string[]).includes(options.agyApproval)
@@ -123,20 +102,18 @@ export function resolveSettings(input: {
   const permission = minOrdered(PERMISSION_ORDER, base.permission, optApproval, sandboxCap(sandbox), previousSettings?.permission)
   const steerMode: SteerMode = options.agySteer === 'interrupt-and-resend' ? 'interrupt-and-resend' : 'queue'
 
-  const settings: AgyRunSettings = { sandbox, permission, steerMode }
-
-  if (directive.model) settings.model = directive.model
-  else if (isSet(options.agyModel)) settings.defaultModel = options.agyModel!.trim()
-
-  if (isSet(options.agyEffort) && (EFFORTS as readonly string[]).includes(options.agyEffort!)) {
-    settings.defaultEffort = options.agyEffort as Effort
+  return {
+    sandbox,
+    permission,
+    steerMode,
+    ...resolveModelAndEffort(EFFORTS, {
+      defaultModel: options.agyModel,
+      defaultEffort: options.agyEffort,
+      directiveModel: directive.model,
+      directiveEffort: directive.effort,
+      agentEffort,
+    }),
   }
-  if (directive.effort) settings.effort = directive.effort
-  else if (agentEffort === 'lower') settings.effortStep = -1
-  else if (agentEffort === 'higher') settings.effortStep = 1
-  else if (agentEffort && (EFFORTS as readonly string[]).includes(agentEffort)) settings.effort = agentEffort as Effort
-
-  return settings
 }
 
 /** Inlined into the first prompt of a newly created agy session (1x tier, no custom agent files). */

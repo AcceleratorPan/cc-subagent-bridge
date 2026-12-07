@@ -4,9 +4,9 @@ function splitLines(text) {
 
 /** Builds unified diff hunks consumed by core/mirror.ts#parseHunks. */
 export function unifiedHunk(oldText, newText, context = 3) {
-  if (oldText === newText) return ''
   const old = String(oldText ?? '')
   const next = String(newText ?? '')
+  if (old === next) return ''
   const oldLines = splitLines(old)
   const newLines = splitLines(next)
 

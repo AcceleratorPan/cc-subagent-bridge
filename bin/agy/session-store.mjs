@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { withDirLock } from '../bridge-io.mjs'
 
 export const MAX_SESSIONS = 200
 export const DEFAULT_LOCK_OPTS = { staleMs: 30_000, maxWaitMs: 10_000 }
@@ -21,37 +22,11 @@ export function normalizeCwd(cwd) {
 async function withLock(storePath, lockOpts, task) {
   const staleMs = lockOpts?.staleMs ?? DEFAULT_LOCK_OPTS.staleMs
   const maxWaitMs = lockOpts?.maxWaitMs ?? DEFAULT_LOCK_OPTS.maxWaitMs
-  const dir = path.dirname(storePath)
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const lockDir = `${storePath}.lock`
-  const deadline = Date.now() + maxWaitMs
-
-  for (;;) {
-    try {
-      fs.mkdirSync(lockDir, { mode: 0o700 })
-      break
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err
-      try {
-        const stat = fs.statSync(lockDir)
-        if (Date.now() - stat.mtimeMs > staleMs) {
-          fs.rmSync(lockDir, { recursive: true, force: true })
-          continue
-        }
-      } catch {}
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for agy session store lock after ${maxWaitMs}ms`)
-      }
-      const delay = Math.min(50 + Math.random() * 100, Math.max(1, deadline - Date.now()))
-      await new Promise(resolve => setTimeout(resolve, delay))
-    }
-  }
-
-  try {
-    return await task()
-  } finally {
-    fs.rmSync(lockDir, { recursive: true, force: true })
-  }
+  return withDirLock(`${storePath}.lock`, task, {
+    staleMs,
+    maxWaitMs,
+    timeoutMessage: `Timed out waiting for agy session store lock after ${maxWaitMs}ms`,
+  })
 }
 
 function readStore(storePath, backupCorrupt = true) {
@@ -80,8 +55,6 @@ function readStore(storePath, backupCorrupt = true) {
 }
 
 function writeStore(storePath, store) {
-  const dir = path.dirname(storePath)
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const trimmed = [...store.sessions]
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
     .slice(0, MAX_SESSIONS)

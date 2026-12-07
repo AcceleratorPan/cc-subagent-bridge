@@ -4,7 +4,8 @@
 
 import http from 'node:http'
 import { createInterface } from 'node:readline'
-import { SEND_MESSAGE_TOOL } from '../bridge-tools.mjs'
+import { emit as send } from '../bridge-io.mjs'
+import { BRIDGE_MCP_SERVER, SEND_MESSAGE_TOOL } from '../bridge-tools.mjs'
 
 function parseSocketArg(argv) {
   const idx = argv.indexOf('--socket')
@@ -53,14 +54,10 @@ function postSocket(socketPath, route, payload, timeoutMs = 120_000) {
 }
 
 const socketPath = parseSocketArg(process.argv.slice(2))
-const send = obj => {
-  try {
-    process.stdout.write(JSON.stringify(obj) + '\n')
-  } catch {}
-}
-
 const rl = createInterface({ input: process.stdin })
-rl.on('close', () => process.exit(0))
+const stop = () => process.exit(0)
+process.stdout.on('error', stop)
+rl.on('close', stop)
 rl.on('line', async line => {
   if (!line.trim()) return
   let msg
@@ -80,7 +77,7 @@ rl.on('line', async line => {
         result: {
           protocolVersion: params?.protocolVersion || '2025-11-25',
           capabilities: { tools: {} },
-          serverInfo: { name: 'cc-bridge', version: '0.4.0' },
+          serverInfo: { name: BRIDGE_MCP_SERVER, version: '0.4.1' },
         },
       })
       break
@@ -94,40 +91,24 @@ rl.on('line', async line => {
       break
 
     case 'tools/call': {
+      const toolReply = (text, isError) => send({
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text }], isError },
+      })
       const toolName = params?.name
-      if (toolName !== 'send_message') {
-        send({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [{ type: 'text', text: `Unknown tool: ${toolName}` }],
-            isError: true,
-          },
-        })
+      if (toolName !== SEND_MESSAGE_TOOL.name) {
+        toolReply(`Unknown tool: ${toolName}`, true)
         break
       }
       try {
         const res = await postSocket(socketPath, '/outbound-call', {
-          tool: 'send_message',
+          tool: SEND_MESSAGE_TOOL.name,
           arguments: params?.arguments ?? {},
         })
-        send({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [{ type: 'text', text: String(res?.text ?? '') }],
-            isError: Boolean(res?.isError),
-          },
-        })
+        toolReply(String(res?.text ?? ''), Boolean(res?.isError))
       } catch (err) {
-        send({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [{ type: 'text', text: `cc-subagent-bridge error: ${err.message}` }],
-            isError: true,
-          },
-        })
+        toolReply(`cc-subagent-bridge error: ${err.message}`, true)
       }
       break
     }

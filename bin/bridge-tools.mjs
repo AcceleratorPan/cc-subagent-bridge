@@ -1,3 +1,5 @@
+export const BRIDGE_MCP_SERVER = 'cc-bridge'
+
 export const SEND_MESSAGE_TOOL = {
   name: 'send_message',
   description:

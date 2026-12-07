@@ -1,5 +1,5 @@
 import type { FinalInfo, ThreadInfo } from '../../core/types'
-import { sessionUsage } from '../shared'
+import { formatReportBody, sessionUsage } from '../shared'
 
 export type AgyUsage = {
   inputTokens: number
@@ -19,17 +19,7 @@ export function sessionLine(thread: ThreadInfo, usage: AgyUsage | null): string 
 }
 
 export function formatReport(final: FinalInfo, thread: ThreadInfo | undefined): string {
-  const body = String(final.text ?? '').trim()
-  let report: string
-  if (final.status === 'completed') {
-    report = body || '(agy finished without a final message)'
-  } else if (final.status === 'interrupted') {
-    report = `⚠ The agy turn was interrupted.${body ? `\n\nLast message:\n${body}` : ''}`
-  } else {
-    const errText = String(final.error ?? final.status)
-    const haltNote = final.halt && !/do not retry/i.test(errText) ? ' (Do not retry automatically; inform the user.)' : ''
-    report = `⚠ The agy turn failed: ${errText}${haltNote}${body ? `\n\nLast message:\n${body}` : ''}`
-  }
+  let report = formatReportBody('agy', final)
 
   const warnings = Array.isArray(final.warnings) ? (final.warnings as unknown[]).map(w => String(w).trim()).filter(Boolean) : []
   if (warnings.length > 0) {

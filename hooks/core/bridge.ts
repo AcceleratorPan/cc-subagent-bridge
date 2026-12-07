@@ -1,9 +1,9 @@
-import type { Register, TurnStepChunk, TurnUsage } from 'claude-code'
+import type { Register, TurnStepChunk, TurnStepResult, TurnUsage } from 'claude-code'
 import { commandInput, type CommandEvent, type MirroredCall, mirrorCommand, mirrorPatch, type PatchEvent } from './mirror'
 import { movedLast, pluginsAfter } from './order'
 import { dataDirectory, loadSavedAgent, saveAgent, type SavedAgent } from './persistence'
 import { controlSocket, helperArgv, post, Runner } from './runner'
-import { type ApiMessage, HANDBACK, handbackActive, lastReport, newInstructions, planStep, type Row } from './step'
+import { type ApiMessage, HANDBACK, handbackActive, lastReport, newInstructions, planStep, type Row, toolResult } from './step'
 import type { $, BackendAdapter, FinalInfo, HelperEvent, SpawnFacts, StepAnswer, ThreadInfo } from './types'
 
 type UsagePayload = {
@@ -51,6 +51,7 @@ type BridgeState = {
   byId: Map<string, BackendAdapter>
   states: Map<string, AgentState>
   spawns: Map<string, SpawnFacts>
+  spawnRegistrations: Map<string, Promise<void>>
   spawnWaiters: Map<string, { ready: Promise<void>; resolve: () => void }>
   agentEfforts: Map<string, string>
   otherAgents: Set<string>
@@ -66,6 +67,7 @@ function createBridgeState(options: Record<string, unknown>, adapters: readonly 
     byId: new Map(adapters.map(a => [a.id, a])),
     states: new Map(),
     spawns: new Map(),
+    spawnRegistrations: new Map(),
     spawnWaiters: new Map(),
     agentEfforts: new Map(),
     otherAgents: new Set(),
@@ -95,10 +97,26 @@ function stateOf(ctx: BridgeState, agentId: string, backend: BackendAdapter): Ag
   return state
 }
 
+function hasLiveAgent(ctx: BridgeState): boolean {
+  for (const state of ctx.states.values()) if (state.live) return true
+  return false
+}
+
+function* endWithText(
+  e: { turnId: string; index: number },
+  index: number,
+  text: string,
+  usage: TurnUsage | null = null,
+): Generator<TurnStepChunk, TurnStepResult> {
+  yield { kind: 'text', index, text }
+  yield { kind: 'stop', stopReason: 'end_turn', usage }
+  return { turnId: e.turnId, index: e.index, answer: text, toolUses: [], stopReason: 'end_turn', usage: null }
+}
+
 // The first step of a fresh agent can run before its `agent.spawn` hook has
 // heard the agent's id: give that hook a moment.
 async function awaitSpawn($: $, ctx: BridgeState, agentId: string) {
-  if (ctx.spawns.has(agentId)) return
+  if (ctx.spawns.has(agentId) || ctx.otherAgents.has(agentId)) return
   let waiter = ctx.spawnWaiters.get(agentId)
   if (!waiter) {
     let resolve!: () => void
@@ -113,6 +131,8 @@ async function awaitSpawn($: $, ctx: BridgeState, agentId: string) {
 }
 
 async function resolveAgent($: $, ctx: BridgeState, agentId: string): Promise<{ adapter: BackendAdapter; description: string } | undefined> {
+  const registration = ctx.spawnRegistrations.get(agentId)
+  if (registration) await registration
   if (ctx.otherAgents.has(agentId)) return undefined
   let spawned = ctx.spawns.get(agentId)
   if (spawned) {
@@ -176,13 +196,12 @@ function steer($: $, state: AgentState, text?: string): Promise<SteerResult> {
     runner.steerInFlight = true
     const { status } = await post($, runner.socket, '/steer', { text: message })
     runner.steerInFlight = false
-    if (state.pending !== queue) return 'stopped'
+    if (!owned() || state.runner !== runner) return status === 409 ? 'stopped' : 'unconfirmed'
     if (status === 200 || status === 202) return 'steered'
     if (status !== 409) {
       runner.unconfirmedSteers++
       return 'unconfirmed'
     }
-    if (!owned() || state.runner !== runner) return 'stopped'
     runner.deferSteers = true
     return 'pending'
   }
@@ -382,6 +401,7 @@ async function* streamRun(
   const adapter = state.backend
   let index = 0
   let started = false
+  let outbound = false
   const toolUses: { name: string; input: unknown }[] = []
   let text = ''
   const yieldTool = function* (name: string, input: unknown, id = callId(adapter)): Generator<TurnStepChunk, string> {
@@ -410,7 +430,8 @@ async function* streamRun(
         runner.putBack(events.slice(i))
         break
       }
-      if (event.type === 'command-start' && started) {
+      // A live Bash mirror can wait for a result that the next step must send.
+      if (event.type === 'command-start' && (started || outbound)) {
         runner.putBack(events.slice(i))
         break
       }
@@ -484,6 +505,7 @@ async function* streamRun(
           const summary = messageSummary(event.summary, question)
           const id = yield* yieldTool('SendMessage', { to: 'main', message, summary })
           state.calls.set(id, { questionId })
+          outbound = true
           break
         }
         case 'call': {
@@ -500,6 +522,7 @@ async function* streamRun(
               : {}
           const id = yield* yieldTool(tool, input)
           state.calls.set(id, { callId: String(event.callId) })
+          outbound = true
           break
         }
         case 'steered':
@@ -558,14 +581,14 @@ async function* streamRun(
 
     const queue = state.pending
     if (final?.deferredSteers?.length) queue.unshift(...final.deferredSteers)
-    if (!completed) {
-      const dropped = queue.length
+    const followUp = completed && queue.length > 0 && !!state.threadId
+    if (!followUp && queue.length) {
+      const reason = completed ? 'no session ID was available' : `${adapter.label} stopped`
+      report += `\n\n(${queue.length} queued message(s) from Claude were not run because ${reason}.)`
       queue.length = 0
-      if (dropped > 0) report += `\n\n(${dropped} queued message(s) from Claude were not run because ${adapter.label} stopped.)`
     }
 
     // Messages that came as the turn ended run one more turn, in this same step.
-    const followUp = completed && queue.length > 0 && !!state.threadId
     detachRunner(ctx, agentId, state, runner.finish(), followUp ? queue : undefined)
     if (followUp) {
       state.carried = report
@@ -583,7 +606,7 @@ async function* streamRun(
       throw new Error(`${err instanceof Error ? err.message : String(err)}\n\n${report}`)
     }
     if (state.pending !== queue || signal.aborted) throw new Error('aborted')
-    if (!completed) state.pending = []
+    state.pending = []
     const usage = takeUsage(state)
     if (viaHandback) {
       const input = { message: report }
@@ -591,9 +614,7 @@ async function* streamRun(
       yield { kind: 'stop', stopReason: 'tool_use', usage }
       return { turnId: e.turnId, index: e.index, answer: text, toolUses, stopReason: 'tool_use', usage: null }
     }
-    yield { kind: 'text', index, text: report }
-    yield { kind: 'stop', stopReason: 'end_turn', usage }
-    return { turnId: e.turnId, index: e.index, answer: report, toolUses: [], stopReason: 'end_turn', usage: null }
+    return yield* endWithText(e, index, report, usage)
   }
 }
 
@@ -632,15 +653,18 @@ async function answerMirrored($: $, ctx: BridgeState, e: { tool_use_id: string; 
 async function answerCalls($: $, state: AgentState, rows: readonly Row[]) {
   const runner = state.runner
   if (state.calls.size === 0 || !runner) return
-  for (const row of rows) {
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index]!
     for (const use of row.toolUses) {
       const call = state.calls.get(use.tool_use_id)
-      if (call === undefined || use.text === undefined) continue
+      if (call === undefined) continue
+      const result = toolResult(use, rows, index)
+      if (!result) continue
       state.calls.delete(use.tool_use_id)
       if ('questionId' in call) {
-        if (use.isError) await post($, runner.socket, '/question-answer', { questionId: call.questionId, answer: null })
+        if (result.isError) await post($, runner.socket, '/question-answer', { questionId: call.questionId, answer: null })
       } else {
-        await post($, runner.socket, '/tool-result', { callId: call.callId, text: use.text, isError: use.isError === true })
+        await post($, runner.socket, '/tool-result', { callId: call.callId, text: result.text, isError: result.isError === true })
       }
       if (state.runner !== runner || state.calls.size === 0) return
     }
@@ -675,10 +699,15 @@ export const registerBridge = (
 
   // The Agent call's own `effort` ("lower" and "higher" included), which the
   // subagent's loop only knows resolved for a Claude model.
-  on('tool.call', { tool: 'Agent' }, ($, e, next) => {
+  on('tool.call', { tool: 'Agent' }, async ($, e, next) => {
     const { effort } = e as { effort?: string }
-    if (effort !== undefined) ctx.agentEfforts.set(e.tool_use_id, effort)
-    return next(e)
+    if (effort === undefined) return next(e)
+    ctx.agentEfforts.set(e.tool_use_id, effort)
+    try {
+      return await next(e)
+    } finally {
+      ctx.agentEfforts.delete(e.tool_use_id)
+    }
   }).catch(($, e, next) => next(e))
 
   // A mirrored call already ran inside the backend: answer it with its outcome.
@@ -696,22 +725,38 @@ export const registerBridge = (
   }).catch(($, e, next) => next(e))
 
   on('agent.spawn', async ($, e, next) => {
-    const adapter = adapterForType($, ctx, e.subagentType)
     const effort = ctx.agentEfforts.get(e.tool_use_id)
     ctx.agentEfforts.delete(e.tool_use_id)
-    if (!adapter) return next(e)
     const result = await next(e)
-    const agentId = result.agentId
-    if (agentId) {
-      const known = ctx.spawns.get(agentId)
-      ctx.spawns.set(agentId, {
-        backend: adapter.id,
-        description: e.description || known?.description || '',
-        permissionMode: e.permissionMode ?? known?.permissionMode,
-        cwd: e.cwd ?? known?.cwd,
-        effort: e.resume ? known?.effort : effort,
-      })
-      stateOf(ctx, agentId, adapter).live = true
+    const agentId = result?.agentId
+    if (!agentId) return result
+    const registration = (async () => {
+      if (ctx.otherAgents.has(agentId)) return
+      // Inner hooks can rewrite subagentType, and next() only returns the ID and model.
+      const info = ctx.spawns.has(agentId) ? undefined
+        : (await $.agent.list().catch(() => [])).find(agent => agent.id === agentId)
+      const adapter = ctx.states.get(agentId)?.backend ?? adapterForType($, ctx, info?.type ?? e.subagentType)
+      if (adapter && !ctx.otherAgents.has(agentId)) {
+        const known = ctx.spawns.get(agentId)
+        ctx.spawns.set(agentId, {
+          backend: adapter.id,
+          description: info?.description || e.description || known?.description || '',
+          permissionMode: e.permissionMode ?? known?.permissionMode,
+          cwd: info?.cwd ?? e.cwd ?? known?.cwd,
+          effort: e.resume ? known?.effort : effort,
+        })
+        const state = stateOf(ctx, agentId, adapter)
+        if (!state.live) state.turnId = undefined
+        state.live = true
+      } else if (info) {
+        ctx.otherAgents.add(agentId)
+      }
+    })()
+    ctx.spawnRegistrations.set(agentId, registration)
+    try {
+      await registration
+    } finally {
+      ctx.spawnRegistrations.delete(agentId)
       ctx.spawnWaiters.get(agentId)?.resolve()
       ctx.spawnWaiters.delete(agentId)
     }
@@ -722,14 +767,18 @@ export const registerBridge = (
   // backend: straight into the running turn, or into the next one when none runs yet.
   on('session.send', async ($, e, next) => {
     if (e.to === 'main') return next(e)
-    let agentId = ctx.states.has(e.to) ? e.to : undefined
+    const text = e.text.trimStart()
+    const isAnswer = /^@bridge-answer(?:\s|$)/.test(text)
+    if (!isAnswer && !ctx.spawnRegistrations.size && !hasLiveAgent(ctx)) return next(e)
+    let agentId = ctx.states.has(e.to) || ctx.spawnRegistrations.has(e.to) ? e.to : undefined
     if (!agentId) {
       const named = (await $.agent.list()).find(a => (a.name === e.to || a.id === e.to) && adapterForType($, ctx, a.type) !== undefined)
       agentId = named?.id
     }
+    const registration = agentId && ctx.spawnRegistrations.get(agentId)
+    if (registration) await registration
     const state = agentId ? ctx.states.get(agentId) : undefined
-    const text = e.text.trimStart()
-    if (agentId && /^@bridge-answer(?:\s|$)/.test(text)) return answerQuestion($, state?.runner, text)
+    if (agentId && isAnswer) return answerQuestion($, state?.runner, text)
     if (!state?.live) return next(e)
     const outcome = await steer($, state, e.text)
     if (outcome === 'stopped') return { isDelivered: false, reason: 'The bridged run stopped before delivery.' }
@@ -796,55 +845,68 @@ export const registerBridge = (
         return { turnId: e.turnId, index: e.index, answer: '', toolUses: [{ name: HANDBACK, input }], stopReason: 'tool_use', usage: null }
       }
       const text = (plan.kind === 'deliver' ? plan.report : plan.text) || 'Report delivered.'
-      yield { kind: 'text', index: 0, text }
-      yield { kind: 'stop', stopReason: 'end_turn', usage: null }
-      return { turnId: e.turnId, index: e.index, answer: text, toolUses: [], stopReason: 'end_turn', usage: null }
+      return yield* endWithText(e, 0, text)
     } catch (err) {
       const stopped = state && state.pending !== queue
       if (state && !stopped) stopRun(ctx, agentId, state)
       if (stopped || next.signal.aborted) return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null }
       const text = `⚠ ${$.plugin.name} failed: ${err instanceof Error ? err.message : String(err)}`
-      yield { kind: 'text', index: 0, text }
-      yield { kind: 'stop', stopReason: 'end_turn', usage: null }
-      return { turnId: e.turnId, index: e.index, answer: text, toolUses: [], stopReason: 'end_turn', usage: null }
+      return yield* endWithText(e, 0, text)
     }
   })
 
   // An agent stopped between its steps leaves no step to end its backend turn.
-  on('turn.complete', ($, e, next) => {
+  on('turn.complete', async ($, e, next) => {
     if (!e.agentId || !e.isAborted) return next(e)
+    const registration = ctx.spawnRegistrations.get(e.agentId)
+    if (registration) await registration
     const state = ctx.states.get(e.agentId)
     const { turnId } = e as { turnId?: string }
-    if (state?.live && (turnId === undefined || turnId === state.turnId)) stopRun(ctx, e.agentId, state)
+    if (state?.live && (turnId === undefined || state.turnId === undefined || turnId === state.turnId)) stopRun(ctx, e.agentId, state)
     return next(e)
   })
 
   for (const adapter of ctx.adapters) {
     on('command.run', { command: adapter.command.name }, async ($, e) => {
-      if (e.args.trim() === 'order') {
-        const settingsFile = `${(await $.env.get('CLAUDE_CONFIG_DIR')) || `${await $.env.get('HOME')}/.claude`}/settings.json`
-        const moved = movedLast(String(await $.fs.read(settingsFile)), $.plugin.name)
-        if (!moved) return { text: `${$.plugin.name} already comes last in ${settingsFile}.` }
-        await $.fs.write(settingsFile, moved)
-        return { text: `Moved ${$.plugin.name} last in enabledPlugins of ${settingsFile}. Restart Claude Code to apply.` }
+      try {
+        if (e.args.trim() === 'order') {
+          const settingsFile = `${(await $.env.get('CLAUDE_CONFIG_DIR')) || `${await $.env.get('HOME')}/.claude`}/settings.json`
+          const moved = movedLast(String(await $.fs.read(settingsFile)), $.plugin.name)
+          if (!moved) return { text: `${$.plugin.name} already comes last in ${settingsFile}.` }
+          await $.fs.write(settingsFile, moved)
+          return { text: `Moved ${$.plugin.name} last in enabledPlugins of ${settingsFile}. Restart Claude Code to apply.` }
+        }
+        const userSettings = (await $.settings.read({ source: 'user' })) as { enabledPlugins?: Record<string, unknown> }
+        const after = pluginsAfter(userSettings?.enabledPlugins ?? {}, $.plugin.name)
+        const cwd = await $.session.cwd()
+        const runHelper = async (op: string, payload: Record<string, unknown>, timeoutMs = 60_000): Promise<HelperEvent[]> => {
+          const ran = await $.process.run(helperArgv($, adapter), {
+            stdin: JSON.stringify({ op, ...payload }),
+            timeoutMs,
+          })
+          let events: HelperEvent[]
+          try {
+            events = ran.stdout.split('\n').filter(line => line.trim()).map(line => {
+              const event = JSON.parse(line)
+              if (typeof event?.type !== 'string') throw new Error('Missing event type')
+              return event
+            })
+          } catch {
+            if (ran.exitCode === 0) throw new Error(`${op} helper returned invalid JSONL`)
+            events = []
+          }
+          const failed = events.find(event => event.type === 'error')
+          if (failed) throw new Error(String(failed.message))
+          if (ran.exitCode !== 0) {
+            const stderr = ran.stderr.trim().slice(-500)
+            throw new Error(`${op} helper exited with code ${ran.exitCode}${stderr ? `\n${stderr}` : ''}`)
+          }
+          return events
+        }
+        return await adapter.runCommand({ options: ctx.options, args: e.args, cwd, runHelper, pluginsAfter: after })
+      } catch (err) {
+        return { text: `${adapter.label}: ${err instanceof Error ? err.message : String(err)}`, exitCode: 1 }
       }
-      const userSettings = (await $.settings.read({ source: 'user' })) as { enabledPlugins?: Record<string, unknown> }
-      const after = pluginsAfter(userSettings?.enabledPlugins ?? {}, $.plugin.name)
-      const cwd = await $.session.cwd()
-      const runHelper = async (op: string, payload: Record<string, unknown>, timeoutMs = 60_000): Promise<HelperEvent[]> => {
-        const ran = await $.process.run(helperArgv($, adapter), {
-          stdin: JSON.stringify({ op, ...payload }),
-          timeoutMs,
-        })
-        const events = ran.stdout
-          .split('\n')
-          .filter(Boolean)
-          .map(line => JSON.parse(line) as HelperEvent)
-        const failed = events.find(event => event.type === 'error')
-        if (failed) throw new Error(String(failed.message))
-        return events
-      }
-      return adapter.runCommand({ options: ctx.options, args: e.args, cwd, runHelper, pluginsAfter: after })
     })
   }
 }

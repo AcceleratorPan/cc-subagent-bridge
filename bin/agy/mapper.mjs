@@ -121,14 +121,6 @@ export class AcpMapper {
         }
         return events
       }
-      case 'agent_thought_chunk':
-      case 'user_message_chunk':
-      case 'usage_update':
-      case 'available_commands_update':
-      case 'current_mode_update':
-      case 'config_option_update':
-      case 'session_info_update':
-        return events
       case 'plan': {
         const items = update.entries ?? update.plan ?? []
         if (Array.isArray(items) && items.length > 0) {
@@ -157,6 +149,7 @@ export class AcpMapper {
         }
         return events
       }
+      // Thought, usage, mode, config, and session-info updates are intentionally ignored.
       default:
         return events
     }
@@ -181,12 +174,12 @@ export class AcpMapper {
       case 'edit':
       case 'delete':
       case 'move': {
+        if (this.permission === 'read-only' && status === 'completed' && !isInternalPlanArtifact(entry)) {
+          this.readOnlyViolated = true
+        }
         const changes = buildPatchChanges(entry)
         if (changes.length > 0) {
           events.push({ type: 'patch', id: entry.toolCallId, status, changes })
-          if (this.permission === 'read-only' && status === 'completed' && !isInternalPlanArtifact(entry)) {
-            this.readOnlyViolated = true
-          }
         } else {
           const target = entry.locations?.[0]?.path ?? entry.rawInput?.Path ?? entry.rawInput?.path ?? entry.title ?? 'file'
           const verb = entry.kind === 'delete' ? 'Deleted' : entry.kind === 'move' ? 'Moved' : 'Edited'

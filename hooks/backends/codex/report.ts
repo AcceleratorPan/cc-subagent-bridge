@@ -1,4 +1,4 @@
-import { sessionUsage } from '../shared'
+import { formatReportBody, sessionUsage } from '../shared'
 
 export type ThreadEvent = {
   threadId: string
@@ -36,11 +36,7 @@ export function threadLine(thread: ThreadEvent, usage: Usage | null): string {
 }
 
 export function formatReport(final: FinalEvent, thread: ThreadEvent | undefined): string {
-  const body = final.text.trim()
-  let report: string
-  if (final.status === 'completed') report = body || '(codex finished without a final message)'
-  else if (final.status === 'interrupted') report = `⚠ The codex turn was interrupted.${body ? `\n\nLast message:\n${body}` : ''}`
-  else report = `⚠ The codex turn failed: ${final.error ?? final.status}${body ? `\n\nLast message:\n${body}` : ''}`
+  const report = formatReportBody('codex', final)
   return thread ? `${report}\n\n${threadLine(thread, final.usage)}` : report
 }
 
