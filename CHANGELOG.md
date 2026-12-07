@@ -48,7 +48,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - The project is open source under the MIT License.
-- An English README with a Chinese translation, contribution and security guides, a code of conduct, issue and pull request templates, and CI that validates and tests the plugin.
+- An English README, contribution and security guides, a code of conduct, issue and pull request templates, and CI that validates and tests the plugin.
 - `license`, `homepage` and `repository` in the plugin manifest.
 
 ## [0.2.3] - 2026-10-20

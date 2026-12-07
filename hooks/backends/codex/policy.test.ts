@@ -27,9 +27,9 @@ describe('parseDirective', () => {
 
 describe('session names', () => {
   test('slugs keep letters of any script', () => {
-    expect(slug('修复 登录超时!')).toBe('修复-登录超时')
+    expect(slug('Исправь Таймаут!')).toBe('исправь-таймаут')
     expect(slug('  Run the Tests  ')).toBe('run-the-tests')
-    expect(slug('a'.repeat(47) + '𠮷b')).toBe('a'.repeat(47) + '𠮷')
+    expect(slug('a'.repeat(47) + '𐀀b')).toBe('a'.repeat(47) + '𐀀')
   })
 
   test('always carry the prefix once', () => {

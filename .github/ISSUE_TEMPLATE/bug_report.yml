@@ -6,7 +6,6 @@ body:
     attributes:
       value: |
         Thanks for reporting a bug. Please do not report security problems here; see [SECURITY.md](https://github.com/AcceleratorPan/cc-subagent-bridge/blob/main/SECURITY.md).
-        Issues in English or Chinese are both fine.
   - type: textarea
     id: what-happened
     attributes:

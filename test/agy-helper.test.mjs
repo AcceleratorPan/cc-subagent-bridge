@@ -82,7 +82,7 @@ describe('agy-agent helper integration (fake-agy)', () => {
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-question-'))
       const socketPath = path.join(tmp, 's', 'bridge.sock')
       const logFile = path.join(tmp, 'fake.jsonl')
-      const answer = { q1: '2', q1_other: '保留蓝色。', features: ['a', 'b'] }
+      const answer = { q1: '2', q1_other: 'keep the café', features: ['a', 'b'] }
       let firstQuestionId
       try {
         const res = await runHelper(
@@ -107,7 +107,7 @@ describe('agy-agent helper integration (fake-agy)', () => {
               assert.equal(event.summary, 'AGY needs an answer')
               assert.equal((await postSocket(socketPath, '/question-answer', { questionId, answer: { ...answer, q1: 'unknown' } })).status, 422)
               assert.equal((await postSocket(socketPath, '/question-answer', { questionId, answer: { ...answer, features: [] } })).status, 422)
-              assert.equal((await postSocket(socketPath, '/question-answer', { questionId, answer }, '蓝')).status, 200)
+              assert.equal((await postSocket(socketPath, '/question-answer', { questionId, answer }, 'é')).status, 200)
               return
             }
             assert.notEqual(questionId, firstQuestionId)

@@ -379,14 +379,14 @@ describe('codex-agent helper integration', () => {
       assert.equal(await post('/question-answer', { questionId: first.questionId, answer: { format: 'HTML', detail: 'cost' } }), 422)
       assert.equal(await post('/question-answer', { questionId: first.questionId, answer: { format: 'Text', detail: 'Include costs' } }), 200)
       assert.equal(await post('/question-answer', { questionId: first.questionId, answer: null }), 404)
-      assert.equal(await post('/question-answer', { questionId: second.questionId, answer: { sections: '限制和结果' } }, '限制'), 200)
+      assert.equal(await post('/question-answer', { questionId: second.questionId, answer: { sections: 'limits and results, café' } }, 'é'), 200)
     })
     assert.equal(res.code, 0)
     const final = res.events.find(event => event.type === 'final')
     assert.equal(final.status, 'completed')
     assert.deepEqual(JSON.parse(final.text), {
       'q-1': { answers: { format: { answers: ['Text'] }, detail: { answers: ['user_note: Include costs'] } } },
-      'q-2': { answers: { sections: { answers: ['user_note: 限制和结果'] } } },
+      'q-2': { answers: { sections: { answers: ['user_note: limits and results, café'] } } },
     })
   })
 

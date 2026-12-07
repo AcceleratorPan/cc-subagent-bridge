@@ -30,7 +30,7 @@ describe('agy parseDirective', () => {
 
 describe('agy session names', () => {
   test('normalizes slug and claude-subagent- prefix', () => {
-    expect(slug('修复 构建!')).toBe('修复-构建')
+    expect(slug('Γεια σου!')).toBe('γεια-σου')
     expect(sessionName('fix-build')).toBe('claude-subagent-fix-build')
     expect(sessionName('claude-subagent-fix-build')).toBe('claude-subagent-fix-build')
     expect(sessionName('***')).toBe('claude-subagent-agent')

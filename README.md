@@ -4,8 +4,6 @@
 [![Version](https://img.shields.io/github/package-json/v/AcceleratorPan/cc-subagent-bridge?filename=.claude-plugin%2Fplugin.json&label=version)](.claude-plugin/plugin.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-English | [简体中文](README.zh-CN.md)
-
 A [Claude Code](https://docs.anthropic.com/en/docs/claude-code) plugin that lets Claude use [OpenAI Codex](https://github.com/openai/codex) and Google Antigravity (`agy`) the way it uses its own subagents, with Claude leading the work.
 
 It adds no new tools for the model. The codex and agy subagents are ordinary agent types (`cc-subagent-bridge:codex` and `cc-subagent-bridge:agy`):

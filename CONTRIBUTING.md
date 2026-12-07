@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve cc-subagent-bridge. Bug reports, ideas and pull requests are all welcome, in English or Chinese.
+Thanks for helping improve cc-subagent-bridge. Bug reports, ideas and pull requests are all welcome.
 
 ## Reporting a bug
 
@@ -53,7 +53,7 @@ Say in the pull request what you tried.
 - Keep a pull request to one change, and describe what it fixes or adds and why.
 - Match the surrounding code: TypeScript without semicolons, single quotes, two-space indentation, and short comments that explain why rather than what.
 - Write commit messages as a short summary in the imperative ("Show codex commands live"), with a body when the reason is not obvious.
-- Update both `README.md` and `README.zh-CN.md` when behaviour or settings change.
+- Update `README.md` when behaviour or settings change.
 - Add an entry to `CHANGELOG.md`.
 
 ## Releases

@@ -9,5 +9,5 @@
 ## Checklist
 
 - [ ] `claude plugin validate .` and `claude plugin test .` pass
-- [ ] `README.md` and `README.zh-CN.md` are updated, if behaviour or settings changed
+- [ ] `README.md` is updated, if behaviour or settings changed
 - [ ] `CHANGELOG.md` has an entry
