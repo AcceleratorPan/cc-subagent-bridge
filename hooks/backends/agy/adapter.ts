@@ -1,16 +1,14 @@
 import type { BackendAdapter, CommandContext, RunContext, ThreadInfo } from '../../core/types'
-import { agentTools, fallbackPrompt, pluginOrderLine, runFields, runIntent, showOption } from '../shared'
+import { agentTools, fallbackPrompt, formatSessionRow, modelAndEffort, NAME_PREFIX, pluginOrderLine, runFields, runIntent, showOption } from '../shared'
 import {
-  AGENT_NAME,
   type AgyRunSettings,
   type Directive,
-  NAME_PREFIX,
   type Options,
   parseDirective,
   resolveSettings,
   roleInstructions,
 } from './policy'
-import { formatReport, threadIdFromReport } from './report'
+import { formatReport, reportTags, threadIdFromReport } from './report'
 
 function describeAgent(rawOptions: Record<string, unknown>): string {
   const options = rawOptions as Options
@@ -33,11 +31,12 @@ function describeAgent(rawOptions: Record<string, unknown>): string {
 
 export const agyBackend: BackendAdapter = {
   id: 'agy',
-  agentName: AGENT_NAME,
+  agentName: 'agy',
   label: 'agy',
   helperPath: 'bin/agy-agent.mjs',
   callPrefix: 'toolu_agybridge_',
   ...agentTools,
+  reportTags,
   command: {
     name: 'agy',
     description: 'cc-subagent-bridge: agy subagent sessions of this project, settings and quota; `order` puts the bridge last',
@@ -76,7 +75,7 @@ export const agyBackend: BackendAdapter = {
 
   threadNotice(thread: ThreadInfo, name: string | undefined): string {
     const parts = [`agy session ${name ?? '(unnamed)'} (${thread.resumed ? 'resumed' : 'new'})`]
-    const modelEffort = [thread.model, thread.effort].filter(Boolean).join('/')
+    const modelEffort = modelAndEffort(thread)
     if (modelEffort) parts.push(modelEffort)
     if (thread.sandbox) parts.push(`sandbox ${String(thread.sandbox)}`)
     if (thread.permission) parts.push(`permission ${String(thread.permission)}`)
@@ -104,17 +103,17 @@ export const agyBackend: BackendAdapter = {
     const option = (key: keyof Options, fallback = 'inherit') => options[key] || fallback
 
     const lines = [
-      'cc-subagent-bridge AGY settings (/config, conservative upper bounds on top of Claude permissionMode):',
+      'AGY settings (/config, conservative upper bounds on top of Claude permissionMode):',
       `  agyModel ${option('agyModel')} · agyEffort ${option('agyEffort')} · agySandbox ${option('agySandbox', 'follow-claude')} · agyApproval ${option('agyApproval', 'follow-claude')} · agySteer ${option('agySteer', 'queue')}`,
       `agy subagent sessions in ${ctx.cwd}:`,
       ...(sessions?.length
-        ? sessions.map(s => `  ${s.name}  ${s.sessionId}  ${s.model ?? ''}  ${new Date(s.updatedAt * 1000).toLocaleString()}`)
+        ? sessions.map(s => formatSessionRow(s.name, s.sessionId, s.model, s.updatedAt))
         : [sessions ? '  (none yet)' : '  sessions unavailable']),
       'agy usage:',
       ...(typeof usageText === 'string' && usageText.trim()
         ? usageText.trim().split('\n').map(l => `  ${l}`)
         : ['  usage unavailable']),
-      pluginOrderLine(ctx.pluginsAfter, 'agy', 'agy'),
+      pluginOrderLine(ctx.pluginsAfter, 'agy'),
     ]
     return { text: lines.join('\n') }
   },

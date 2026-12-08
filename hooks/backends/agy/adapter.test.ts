@@ -10,7 +10,7 @@ function makeCtx(input: string, overrides: Partial<RunContext> = {}): RunContext
     options: {},
     intent,
     rawInput: input,
-    facts: { backend: 'agy', description: 'Fix build', permissionMode: 'default', effort: 'high' },
+    facts: { description: 'Fix build', permissionMode: 'default', effort: 'high' },
     description: 'Fix build',
     cwd: '/repo',
     socket: '/tmp/cc-subagent-bridge/agent_1.sock',
@@ -122,7 +122,6 @@ describe('agyBackend.describeAgent & threadNotice & runCommand', () => {
   test('runCommand handles usage success and degrades gracefully when usage fails', async () => {
     const ok = await agyBackend.runCommand({
       options: {},
-      args: '',
       cwd: '/repo',
       pluginsAfter: [],
       runHelper: async op =>
@@ -136,7 +135,6 @@ describe('agyBackend.describeAgent & threadNotice & runCommand', () => {
 
     const degraded = await agyBackend.runCommand({
       options: {},
-      args: '',
       cwd: '/repo',
       pluginsAfter: ['other@m'],
       runHelper: async op => {

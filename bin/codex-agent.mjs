@@ -13,19 +13,17 @@
 //   POST /interrupt
 
 import { spawn } from 'node:child_process'
-import { createInterface } from 'node:readline'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { emit, listenControl, readStdin, steerWarnings, truncateCommandOutput, watchChildTransport, withDirLock } from './bridge-io.mjs'
+import { emit, listenControl, readJsonLines, runOperation, steerWarnings, truncateCommandOutput, watchChildTransport, withDirLock } from './bridge-io.mjs'
 import { createQuestions } from './bridge-questions.mjs'
-import { SEND_MESSAGE_TOOL } from './bridge-tools.mjs'
+import { availableName, SEND_MESSAGE_TOOL } from './bridge-tools.mjs'
 import { VERSION } from './bridge-version.mjs'
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 const NOTE_LIMIT = 600
-const CANCELLED_QUESTION = Symbol('cancelled question')
 // thread/list only shows interactive sources unless told otherwise.
 const SOURCE_KINDS = ['cli', 'vscode', 'exec', 'appServer', 'unknown']
 
@@ -42,33 +40,16 @@ class AppServer {
   constructor(codexPath, cwd, onRequest) {
     this.nextId = 1
     this.pending = new Map()
-    this.listeners = new Set()
     this.onRequest = onRequest ?? answerServerRequest
     this.child = spawn(codexPath, ['app-server'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] })
     const pipeError = detail => new Error(`codex app-server ${detail}: ${clip(this.stderr, 400)}`)
     watchChildTransport(this, { pipeError, exitError: (code, signal) => pipeError(`exited (${signal ?? code})`) })
     this.child.stdin.on('error', err => this.failPipe(`stdin write failed (${err.message})`))
-    this.exited = new Promise(resolve => {
-      this.child.once('exit', (code, signal) => {
-        resolve()
-        this.failPipe(`exited (${signal ?? code})`)
-      })
-      this.child.on('error', () => {
-        if (!this.child.pid) resolve()
-      })
-    })
-    const stdout = createInterface({ input: this.child.stdout })
-    stdout.on('line', line => this.onLine(line))
-    stdout.once('close', () => this.failPipe('closed stdout unexpectedly'))
+    readJsonLines(this.child.stdout, msg => this.onMessage(msg))
+      .once('close', () => this.failPipe('closed stdout unexpectedly'))
   }
 
-  onLine(line) {
-    let msg
-    try {
-      msg = JSON.parse(line)
-    } catch {
-      return
-    }
+  onMessage(msg) {
     if (msg.id !== undefined && msg.method === undefined) {
       const waiter = this.pending.get(msg.id)
       if (!waiter) return
@@ -82,7 +63,7 @@ class AppServer {
           if (answer !== undefined) this.respond(msg.id, answer)
         })
     } else if (msg.method !== undefined) {
-      for (const listener of this.listeners) listener(msg.method, msg.params ?? {})
+      this.onNotification?.(msg.method, msg.params ?? {})
     }
   }
 
@@ -103,12 +84,7 @@ class AppServer {
     const id = this.nextId++
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
-      try {
-        this.send({ id, method, params })
-      } catch (err) {
-        this.pending.delete(id)
-        reject(err)
-      }
+      this.send({ id, method, params })
     })
   }
 
@@ -272,51 +248,70 @@ class RolloutTail {
   constructor(file) {
     this.file = file
     this.rest = Buffer.alloc(0)
+    this.offset = 0
     try {
-      this.offset = fs.statSync(file).size
-    } catch {
-      this.offset = 0
-    }
+      this.fd = fs.openSync(file, 'r')
+      this.offset = fs.fstatSync(this.fd).size
+    } catch {}
   }
 
   read() {
-    let fd
-    let size
     try {
-      size = fs.statSync(this.file).size
+      this.fd ??= fs.openSync(this.file, 'r')
+      const size = fs.fstatSync(this.fd).size
       if (size <= this.offset) return []
-      fd = fs.openSync(this.file, 'r')
+      const chunk = Buffer.allocUnsafe(size - this.offset)
+      const read = fs.readSync(this.fd, chunk, 0, chunk.length, this.offset)
+      if (read === 0) return []
+      this.offset += read
+      return this.lines(chunk.subarray(0, read))
     } catch {
       return []
     }
-    try {
-      const chunk = Buffer.allocUnsafe(size - this.offset)
-      const read = fs.readSync(fd, chunk, 0, chunk.length, this.offset)
-      if (read === 0) return []
-      this.offset += read
-      const contents = chunk.subarray(0, read)
-      const bytes = this.rest.length ? Buffer.concat([this.rest, contents]) : contents
-      const end = bytes.lastIndexOf(0x0a)
-      if (end < 0) {
-        this.rest = Buffer.from(bytes)
+  }
+
+  lines(contents) {
+    const bytes = this.rest.length ? Buffer.concat([this.rest, contents]) : contents
+    const end = bytes.lastIndexOf(0x0a)
+    this.rest = Buffer.from(bytes.subarray(end + 1))
+    if (end < 0) return []
+    return bytes.subarray(0, end).toString('utf8').split('\n').flatMap(line => {
+      try {
+        const record = JSON.parse(line)
+        return record ? [record] : []
+      } catch {
         return []
       }
-      this.rest = Buffer.from(bytes.subarray(end + 1))
-      return bytes
-        .subarray(0, end)
-        .toString('utf8')
-        .split('\n')
-        .flatMap(line => {
-          try {
-            return [JSON.parse(line)]
-          } catch {
-            return []
-          }
-        })
-    } finally {
-      fs.closeSync(fd)
+    })
+  }
+
+  close() {
+    if (this.fd !== undefined) fs.closeSync(this.fd)
+  }
+}
+
+function matchScriptResults(output, commands, missing) {
+  // `Promise.allSettled` wraps each result as `{status: 'fulfilled', value}`.
+  const outputs = printedObjects(output)
+    .map(result => (result.status === 'fulfilled' && result.value !== null && typeof result.value === 'object' ? result.value : result))
+    .filter(result => typeof result.output === 'string')
+  const byCommand = new Map()
+  for (const result of outputs) {
+    const matching = byCommand.get(result.command) ?? []
+    matching.push(result)
+    byCommand.set(result.command, matching)
+  }
+  const allCommands = outputs.length === commands.length
+  const slots = allCommands ? commands : missing.map(({ command }) => command)
+  const aligned = slots.map(command => byCommand.get(command)?.shift())
+  if (outputs.length === slots.length) {
+    const used = new Set(aligned)
+    const remaining = outputs.filter(result => !used.has(result)).values()
+    for (const [i, result] of aligned.entries()) {
+      if (!result) aligned[i] = remaining.next().value
     }
   }
+  return allCommands ? missing.map(({ index }) => aligned[index]) : aligned
 }
 
 function describePlan(plan) {
@@ -330,14 +325,20 @@ function shiftEffort(effort, step) {
   return EFFORTS[Math.min(EFFORTS.length - 1, Math.max(0, at + step))]
 }
 
-async function findThreadByName(server, cwd, name) {
+async function* threadPages(server, cwd, searchTerm, limit) {
   let cursor
   do {
-    const listed = await server.request('thread/list', { cwd, searchTerm: name, limit: 50, sourceKinds: SOURCE_KINDS, cursor })
-    const exact = (listed.data ?? []).find(t => t.name === name)
-    if (exact) return exact
+    const listed = await server.request('thread/list', { cwd, searchTerm, limit, sourceKinds: SOURCE_KINDS, cursor })
+    yield listed.data ?? []
     cursor = listed.nextCursor
   } while (cursor)
+}
+
+async function findThreadByName(server, cwd, name) {
+  for await (const page of threadPages(server, cwd, name, 50)) {
+    const exact = page.find(t => t.name === name)
+    if (exact) return exact
+  }
 }
 
 // thread/list leaves out threads that have no turn on disk yet, such as one
@@ -361,10 +362,12 @@ async function nameThread(server, cwd, threadId, base) {
   const lock = path.join(home, '.cc-subagent-bridge-names.lock')
   // Helpers started side by side would pick the same free name: one at a time.
   return withDirLock(lock, async () => {
-    const listed = await server.request('thread/list', { cwd, searchTerm: base, limit: 100, sourceKinds: SOURCE_KINDS })
-    const taken = new Set([...(listed.data ?? []).map(t => t.name), ...indexedNames(home)])
-    let name = base
-    for (let n = 2; taken.has(name); n++) name = `${base}-${n}`
+    const taken = new Set()
+    for await (const page of threadPages(server, cwd, base, 100)) {
+      for (const { name } of page) taken.add(name)
+    }
+    for (const name of indexedNames(home)) taken.add(name)
+    const name = availableName(base, taken)
     await server.request('thread/name/set', { threadId, name })
     return name
   }, { timeoutMessage: `Timed out waiting for the Codex session name lock at ${lock}` })
@@ -479,7 +482,7 @@ async function run(req) {
       if (payload?.type !== 'custom_tool_call_output' || !scripts.has(payload.call_id)) continue
       const { script, openedAt } = scripts.get(payload.call_id)
       scripts.delete(payload.call_id)
-      if (!/exec_command\(/.test(script)) continue
+      if (!script.includes('exec_command(')) continue
       const commands = scriptCommands(script)
       const timing = { openedAt, finishedAt: Date.parse(line.timestamp) }
       const missing = []
@@ -493,20 +496,10 @@ async function run(req) {
       if (commands.length && !missing.length) continue
       const parts = Array.isArray(payload.output) ? payload.output.map(part => String(part?.text ?? '')) : [String(payload.output ?? '')]
       const header = /^Script (\w+)\b/.exec(parts[0] ?? '')?.[1]
-      if (header) parts.shift()
+      if (header && parts.length > 1) parts.shift()
       const output = parts.join('')
       // Where the script printed each command's result, each shows on its own.
-      const outputs = printedObjects(output).filter(result => typeof result?.output === 'string')
-      const byCommand = new Map()
-      for (const result of outputs) {
-        const matching = byCommand.get(result.command) ?? []
-        matching.push(result)
-        byCommand.set(result.command, matching)
-      }
-      const aligned = outputs.length === commands.length ? commands.map(command => byCommand.get(command)?.shift()) : null
-      const results = missing.map(({ index, command }, i) => aligned
-        ? aligned[index] ?? outputs[index]
-        : byCommand.get(command)?.shift() ?? (outputs.length === missing.length ? outputs[i] : undefined))
+      const results = missing.length ? matchScriptResults(output, commands, missing) : []
       if (missing.length > 0 && results.every(Boolean)) {
         missing.forEach(({ command }, i) =>
           emitFallback({
@@ -548,15 +541,17 @@ async function run(req) {
           text: describeUserInput(items),
           summary: 'Codex needs your input',
           parse: answer => parseUserInput(items, answer),
-          cancelled: CANCELLED_QUESTION,
         }, pending.signal)
-        if (!pending.signal.aborted && result !== CANCELLED_QUESTION) return { result }
+        if (!pending.signal.aborted && result) return { result }
       } finally {
         if (questionRequests.get(id) === pending) questionRequests.delete(id)
       }
       return
     }
     if (method !== 'item/tool/call') return answerServerRequest(method)
+    if (!req.controlSocket || finished || interrupting) {
+      return { result: { contentItems: [{ type: 'inputText', text: 'Claude tool calls are unavailable.' }], success: false } }
+    }
     return new Promise(resolve => {
       calls.set(params.callId, resolve)
       emit({ type: 'call', callId: params.callId, tool: params.tool, arguments: params.arguments ?? {} })
@@ -568,7 +563,14 @@ async function run(req) {
     pendingMessage = undefined
   }
 
-  server.listeners.add((method, params) => {
+  const interruptTurn = () => server.request('turn/interrupt', { threadId, turnId }).catch(() => {})
+  const setTurnId = id => {
+    if (!id || turnId) return
+    turnId = id
+    if (interrupting && !finished) void interruptTurn()
+  }
+
+  server.onNotification = (method, params) => {
     if (params.threadId && threadId && params.threadId !== threadId) return
     switch (method) {
       case 'serverRequest/resolved':
@@ -613,7 +615,7 @@ async function run(req) {
         if (params.plan?.length) emit({ type: 'note', text: describePlan(params.plan) })
         break
       case 'turn/started':
-        if (startingTurn && !turnId) turnId = params.turn?.id
+        if (startingTurn) setTurnId(params.turn?.id)
         break
       case 'thread/tokenUsage/updated':
         if (!turnId || (params.turnId && params.turnId !== turnId)) break
@@ -631,7 +633,7 @@ async function run(req) {
         resolveDone(params.turn)
         break
     }
-  })
+  }
 
   const steer = async text => {
     try {
@@ -647,10 +649,10 @@ async function run(req) {
   }
 
   const interrupt = async () => {
+    if (interrupting || finished) return
     interrupting = true
     questions.cancelAll()
-    if (!threadId || !turnId || finished) return
-    await server.request('turn/interrupt', { threadId, turnId }).catch(() => {})
+    if (turnId) await interruptTurn()
   }
 
   let control
@@ -699,10 +701,7 @@ async function run(req) {
           answer({ result: { contentItems: [{ type: 'inputText', text: String(data.text ?? '') }], success: !data.isError } })
           return reply(200, { ok: true })
         }
-        if (route === '/question-answer') {
-          const { status, reason } = questions.answer(data.questionId, data.answer)
-          return reply(status, { ok: status === 200, reason })
-        }
+        if (route === '/question-answer') return questions.reply(data, reply)
         if (route === '/interrupt') {
           await interrupt()
           return reply(200, { ok: true })
@@ -730,7 +729,8 @@ async function run(req) {
       model: response.model,
       effort: effort ?? response.reasoningEffort ?? null,
       serviceTier: response.serviceTier ?? null,
-      sandbox: response.sandbox?.type ?? null,
+      // `readOnly` -> `read-only`, as settings and agy spell it.
+      sandbox: response.sandbox?.type?.replace(/[A-Z]/g, c => `-${c.toLowerCase()}`) ?? null,
       approvalPolicy: response.approvalPolicy ?? null,
       approvalsReviewer: response.approvalsReviewer ?? null,
     })
@@ -745,7 +745,7 @@ async function run(req) {
       ...(effort ? { effort } : {}),
     }), done.then(turn => ({ turn }))])
     openingSteers = 0
-    turnId = started.turn.id
+    setTurnId(started.turn.id)
     startingTurn = false
     emit({ type: 'turn', turnId })
     let steerCutoff
@@ -802,23 +802,24 @@ async function run(req) {
       process.exitCode = 1
     }
   } finally {
+    tail?.close()
     await close()
   }
 }
 
 async function list(server, req) {
   const prefix = req.prefix ?? 'claude-subagent-'
-  const listed = await server.request('thread/list', {
-    cwd: req.cwd,
-    searchTerm: prefix,
-    limit: req.limit ?? 50,
-    sourceKinds: SOURCE_KINDS,
-  })
+  const limit = req.limit ?? 50
+  const matches = []
+  for await (const page of threadPages(server, req.cwd, prefix, limit)) {
+    for (const thread of page) {
+      if (thread.name?.startsWith(prefix)) matches.push(thread)
+    }
+    if (matches.length >= limit) break
+  }
   return {
     type: 'threads',
-    data: (listed.data ?? [])
-      .filter(t => t.name?.startsWith(prefix))
-      .map(t => ({ id: t.id, name: t.name, model: t.model, updatedAt: t.updatedAt, path: t.path })),
+    data: matches.slice(0, limit).map(({ id, name, model, updatedAt, path }) => ({ id, name, model, updatedAt, path })),
   }
 }
 
@@ -854,10 +855,4 @@ async function query(req) {
   }
 }
 
-const req = JSON.parse(await readStdin())
-const ops = { run, list: query, config: query, status: query }
-if (!ops[req.op]) {
-  emit({ type: 'error', message: `unknown op ${req.op}` })
-  process.exit(2)
-}
-await ops[req.op](req)
+await runOperation({ run, list: query, config: query, status: query })

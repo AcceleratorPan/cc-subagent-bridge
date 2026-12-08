@@ -63,7 +63,3 @@ The maintainer cuts releases:
 1. Bump `version` in `.claude-plugin/plugin.json`.
 2. Move the changelog entries under the new version.
 3. After merging, tag the release with `claude plugin tag --push`, which creates `cc-subagent-bridge--v<version>`, and publish a GitHub release from the tag.
-
-## Code of Conduct
-
-Everyone taking part in this project is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).

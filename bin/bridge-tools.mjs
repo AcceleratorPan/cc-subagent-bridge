@@ -1,5 +1,11 @@
 export const BRIDGE_MCP_SERVER = 'cc-bridge'
 
+export function availableName(base, taken) {
+  let name = base
+  for (let n = 2; taken.has(name); n++) name = `${base}-${n}`
+  return name
+}
+
 export const SEND_MESSAGE_TOOL = {
   name: 'send_message',
   description:

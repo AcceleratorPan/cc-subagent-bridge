@@ -1,16 +1,13 @@
-import type { EngineInterface, TurnStepChunk, TurnStepResult } from 'claude-code'
+import type { EngineInterface } from 'claude-code'
 
 export type $ = EngineInterface
 export type HelperEvent = { type: string; [key: string]: unknown }
-export type StepAnswer = AsyncGenerator<TurnStepChunk, TurnStepResult | void>
+export type TokenUsage = { inputTokens: number; cachedInputTokens: number; outputTokens: number; cacheWriteInputTokens?: number }
 
-/** Core reads only threadId/name/model; any remaining fields belong to the adapter. */
-export type ThreadInfo = { threadId: string; name: string | null; model?: string | null; [key: string]: unknown }
-/** Text, error, usage and warnings are interpreted by adapter.formatReport. */
-export type FinalInfo = { status: string; halt?: boolean; deferredSteers?: string[]; [key: string]: unknown }
+export type ThreadInfo = { threadId: string; name: string | null; model?: string | null; effort?: string | null; [key: string]: unknown }
+export type FinalInfo = { status: string; halt?: boolean; deferredSteers?: string[]; usage?: TokenUsage | null; [key: string]: unknown }
 
 export type SpawnFacts = {
-  backend: string
   description: string
   permissionMode?: string
   cwd?: string
@@ -43,10 +40,9 @@ export type RunContext = {
 
 export type CommandContext = {
   options: Record<string, unknown>
-  args: string
   cwd: string
   /** Runs a one-shot helper op via $.process.run and returns parsed JSONL events. Throws on failure. */
-  runHelper(op: string, payload: Record<string, unknown>, timeoutMs?: number): Promise<HelperEvent[]>
+  runHelper(op: string, payload: Record<string, unknown>, timeoutMs: number): Promise<HelperEvent[]>
   /** Enabled plugins listed after this plugin (they do not see mirrored tool calls). */
   pluginsAfter: string[]
 }
@@ -57,9 +53,9 @@ export interface BackendAdapter {
   readonly label: string
   readonly helperPath: string
   readonly callPrefix: string
-  readonly reportTag: string
+  readonly reportTags: readonly string[]
   readonly agentTools: readonly string[]
-  readonly outboundTools: Readonly<Record<string, string>>
+  readonly outboundTools: Readonly<Record<string, 'SendMessage'>>
   readonly command: { name: string; description: string; argumentHint?: string }
 
   describeAgent(options: Record<string, unknown>): string

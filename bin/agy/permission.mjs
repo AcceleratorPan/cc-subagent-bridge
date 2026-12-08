@@ -1,11 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { BRIDGE_MCP_SERVER, SEND_MESSAGE_TOOL } from '../bridge-tools.mjs'
+import { editPaths } from './agy-fast.mjs'
 
 const READ_KINDS = new Set(['read', 'search', 'think', 'fetch'])
 const WRITE_KINDS = new Set(['edit', 'delete', 'move'])
 const BRIDGE_SEND_MESSAGE = `mcp_${BRIDGE_MCP_SERVER}_${SEND_MESSAGE_TOOL.name}`
-const PATH_FIELDS = ['Path', 'path', 'file_path', 'TargetFile', 'Destination', 'NewPath', 'newPath']
+const PATH_FIELDS = ['Path', 'path', 'file_path', 'TargetFile', 'Destination', 'NewPath', 'newPath', 'cwd']
 
 /** Matches our local `cc-bridge` MCP `send_message` tool call while rejecting shell/edit spoofing. */
 export function isBridgeSendMessage(toolCall) {
@@ -36,17 +37,20 @@ function resolveNearestRealPath(targetPath, cwd) {
   }
 }
 
-export function isInsideCwd(targetPath, cwd) {
-  if (!targetPath || typeof targetPath !== 'string') return false
+export function arePathsInsideCwd(paths, cwd) {
+  if (!paths.length) return false
   const realCwd = resolveNearestRealPath(cwd, process.cwd())
   if (!realCwd) return false
-  const realTarget = resolveNearestRealPath(targetPath, realCwd)
-  if (!realTarget) return false
-  const rel = path.relative(realCwd, realTarget)
-  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)
+  return paths.every(targetPath => {
+    if (!targetPath || typeof targetPath !== 'string') return false
+    const realTarget = resolveNearestRealPath(targetPath, realCwd)
+    if (!realTarget) return false
+    const rel = path.relative(realCwd, realTarget)
+    return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)
+  })
 }
 
-function extractPaths(toolCall) {
+function extractPaths(toolCall, cwd) {
   const paths = []
   for (const loc of toolCall?.locations ?? []) {
     if (loc?.path) paths.push(loc.path)
@@ -61,6 +65,7 @@ function extractPaths(toolCall) {
   for (const key of PATH_FIELDS) {
     if (typeof raw[key] === 'string' && raw[key]) paths.push(raw[key])
   }
+  paths.push(...editPaths(raw, cwd))
   return [...new Set(paths)]
 }
 
@@ -69,9 +74,10 @@ export function permissionContext(toolCall) {
   const { toolCallId, kind, name, title, rawInput, content, locations } = toolCall
   return {
     toolCallId, kind, name, title,
-    rawInput: Object.fromEntries(
-      PATH_FIELDS.flatMap(key => typeof rawInput?.[key] === 'string' ? [[key, rawInput[key]]] : []),
-    ),
+    rawInput: {
+      ...Object.fromEntries(PATH_FIELDS.flatMap(key => typeof rawInput?.[key] === 'string' ? [[key, rawInput[key]]] : [])),
+      ...(Array.isArray(rawInput?.edits) ? { edits: rawInput.edits.map(edit => ({ path: edit?.path })) } : {}),
+    },
     content: content.flatMap(item => item?.type === 'diff' ? [{ type: 'diff', path: item.path, newPath: item.newPath }] : []),
     locations: locations.map(loc => ({ path: loc?.path })),
   }
@@ -79,19 +85,9 @@ export function permissionContext(toolCall) {
 
 function shouldAllow(policy, toolCall, cwd) {
   const kind = toolCall?.kind
-  if (READ_KINDS.has(kind)) return true
-  if (isBridgeSendMessage(toolCall)) return true
-  if (policy === 'never-prompt') return true
-  if (policy === 'read-only') return false
-  if (policy === 'workspace-auto') {
-    if (kind === 'execute') return true
-    if (WRITE_KINDS.has(kind)) {
-      const paths = extractPaths(toolCall)
-      return paths.length > 0 && paths.every(p => isInsideCwd(p, cwd))
-    }
-    return false
-  }
-  return false
+  if (READ_KINDS.has(kind) || isBridgeSendMessage(toolCall) || policy === 'never-prompt') return true
+  return policy === 'workspace-auto' &&
+    (kind === 'execute' || (WRITE_KINDS.has(kind) && arePathsInsideCwd(extractPaths(toolCall, cwd), cwd)))
 }
 
 /**
@@ -103,23 +99,13 @@ export function decidePermission(policy, toolCall, options, cwd) {
   const allow = shouldAllow(policy, toolCall, cwd)
   const list = Array.isArray(options) ? options : []
 
-  if (allow) {
-    const chosen =
-      list.find(o => o?.kind === 'allow_once') ??
-      (policy === 'never-prompt' ? list.find(o => o?.kind === 'allow_always') : undefined)
-    return {
-      allowed: Boolean(chosen),
-      response: chosen
-        ? { outcome: { outcome: 'selected', optionId: chosen.optionId } }
-        : { outcome: { outcome: 'cancelled' } },
-    }
-  }
-
-  const reject = list.find(o => o?.kind === 'reject_once')
+  const once = allow ? 'allow_once' : 'reject_once'
+  const chosen = list.find(o => o?.kind === once) ??
+    (policy === 'never-prompt' ? list.find(o => o?.kind === 'allow_always') : undefined)
   return {
-    allowed: false,
-    response: reject
-      ? { outcome: { outcome: 'selected', optionId: reject.optionId } }
+    allowed: allow && Boolean(chosen),
+    response: chosen
+      ? { outcome: { outcome: 'selected', optionId: chosen.optionId } }
       : { outcome: { outcome: 'cancelled' } },
   }
 }

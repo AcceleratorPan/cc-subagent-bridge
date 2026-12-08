@@ -206,6 +206,15 @@ function startTurn(params) {
       write({ type: 'custom_tool_call_output', call_id: 'script-failure',
         output: [{ text: 'Script failed\nWall time 0.0 seconds\nOutput:\n' }, { text: 'Script error: stopped' }],
       }, startedAtMs + 2)
+      write({ type: 'custom_tool_call', call_id: 'script-settled', name: 'exec',
+        input: 'text(await Promise.allSettled([tools.exec_command({cmd:"touch ro"}),tools.exec_command({cmd:"ls"})]))' }, startedAtMs + 2)
+      write({ type: 'custom_tool_call_output', call_id: 'script-settled', output: [
+        { text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
+        { text: JSON.stringify([
+          { status: 'fulfilled', value: { chunk_id: 'a', exit_code: 1, output: 'touch: cannot touch \'ro\': Read-only file system\n' } },
+          { status: 'fulfilled', value: { chunk_id: 'b', exit_code: 0, output: 'cli.py\n' } },
+        ]) },
+      ] }, startedAtMs + 3)
       const reportLaterRun = () => {
         startCommand('native-before-poll', commands[3])
         endCommand('native-before-poll', commands[3], 'missing\n')

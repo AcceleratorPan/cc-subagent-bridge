@@ -1,11 +1,10 @@
 import { spawn } from 'node:child_process'
-import { createInterface } from 'node:readline'
-import { watchChildTransport } from '../bridge-io.mjs'
+import { readJsonLines, watchChildTransport } from '../bridge-io.mjs'
 import { assertNoAgentFlag } from './args.mjs'
 
 export class AcpClient {
   constructor(agyPath, args, cwd, { onNotification, onRequest } = {}) {
-    const safeArgs = assertNoAgentFlag([...args])
+    assertNoAgentFlag(args)
     this.nextId = 1
     this.pending = new Map()
     this.pendingServerRequests = new Map()
@@ -13,19 +12,13 @@ export class AcpClient {
     this.onRequest = onRequest
     this.closed = false
 
-    this.child = spawn(agyPath, safeArgs, {
+    this.child = spawn(agyPath, args, {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      shell: false,
-      env: process.env,
     })
 
-    this.onExitHook = () => {
-      try {
-        this.child.kill('SIGKILL')
-      } catch {}
-    }
-    process.on('exit', this.onExitHook)
+    const killOnExit = () => this.child.kill('SIGKILL')
+    process.on('exit', killOnExit)
 
     watchChildTransport(this, {
       pipeError: detail => Object.assign(new Error(detail), { stderrTail: this.stderr, transportClosed: true }),
@@ -35,34 +28,13 @@ export class AcpClient {
     })
     this.child.stdin.on('error', err => this.failPipe(err.message))
 
-    this.exited = new Promise(resolve => {
-      this.child.once('exit', (code, signal) => {
-        process.removeListener('exit', this.onExitHook)
-        this.failPipe('agy acp exited')
-        resolve({ code, signal })
-      })
-      this.child.on('error', () => {
-        if (!this.child.pid) {
-          process.removeListener('exit', this.onExitHook)
-          resolve()
-        }
-      })
-    })
-    this.rl = createInterface({ input: this.child.stdout })
-    this.rl.on('line', line => this.onLine(line))
-    this.rl.on('close', () => {
+    this.exited.then(() => process.removeListener('exit', killOnExit))
+    readJsonLines(this.child.stdout, msg => this.onMessage(msg)).once('close', () => {
       if (!this.closed) this.failPipe('agy acp stdout closed unexpectedly')
     })
   }
 
-  onLine(line) {
-    if (!line.trim()) return
-    let msg
-    try {
-      msg = JSON.parse(line)
-    } catch {
-      return
-    }
+  onMessage(msg) {
     if (msg.id !== undefined && msg.method === undefined) {
       const waiter = this.pending.get(msg.id)
       if (!waiter) return
@@ -96,7 +68,8 @@ export class AcpClient {
         reply({ error: { code: -32601, message: `Method not found: ${msg.method}` } })
         return
       }
-      Promise.resolve(this.onRequest(msg.method, msg.params ?? {}, cancellation?.signal))
+      const answerRequest = async () => this.onRequest(msg.method, msg.params ?? {}, cancellation?.signal)
+      answerRequest()
         .catch(err => ({ error: { code: -32000, message: err instanceof Error ? err.message : String(err) } }))
         .then(answer => reply(answer))
       return
@@ -141,7 +114,7 @@ export class AcpClient {
   }
 
   cancelPendingServerRequests() {
-    for (const { method, reply, cancellation } of [...this.pendingServerRequests.values()]) {
+    for (const { method, reply, cancellation } of this.pendingServerRequests.values()) {
       if (method === 'session/request_permission') {
         reply({ result: { outcome: { outcome: 'cancelled' } } })
       } else if (cancellation) {
@@ -156,21 +129,10 @@ export class AcpClient {
   close(timeoutMs = 4000) {
     if (this.closing) return this.closing
     this.closed = true
-    try {
-      this.child.stdin.end()
-    } catch {}
-    const killTimer = setTimeout(() => {
-      try {
-        this.child.kill('SIGTERM')
-      } catch {}
-    }, Math.min(500, Math.max(0, timeoutMs - 500)))
-    const hardTimer = setTimeout(() => {
-      try {
-        this.child.kill('SIGKILL')
-      } catch {}
-    }, Math.max(0, timeoutMs - 500))
-    killTimer.unref()
-    hardTimer.unref()
+    this.child.stdin.end()
+    const hardDelay = Math.max(0, timeoutMs - 500)
+    const killTimer = setTimeout(() => this.child.kill('SIGTERM'), Math.min(500, hardDelay)).unref()
+    const hardTimer = setTimeout(() => this.child.kill('SIGKILL'), hardDelay).unref()
     let raceTimer
     this.closing = Promise.race([
       Promise.all([this.exited, this.disconnected]),

@@ -1,3 +1,4 @@
+import { agyFastTool, applyEditsChanges, checkCommands, effectiveKind } from './agy-fast.mjs'
 import { buildPatchChanges } from './diff.mjs'
 import { truncateCommandOutput } from '../bridge-io.mjs'
 import { isBridgeSendMessage, permissionContext } from './permission.mjs'
@@ -11,7 +12,7 @@ function clip(text, limit) {
 
 function extractCommand(entry) {
   const raw = entry.rawInput ?? {}
-  const cmd = raw.CommandLine ?? raw.command
+  const cmd = raw.CommandLine ?? raw.command ?? checkCommands(raw)
   if (typeof cmd === 'string' && cmd.trim()) return cmd
   if (Array.isArray(cmd) && cmd.length) return cmd.map(String).join(' ')
   return String(entry.title || entry.name || 'command')
@@ -39,8 +40,9 @@ function isInternalPlanArtifact(entry) {
 }
 
 export class AcpMapper {
-  constructor({ permission = 'workspace-auto', replaying = true } = {}) {
+  constructor({ permission = 'workspace-auto', replaying = true, cwd = process.cwd() } = {}) {
     this.permission = permission
+    this.cwd = cwd
     this.replaying = replaying
     this.calls = new Map()
     this.textBuffer = ''
@@ -56,21 +58,8 @@ export class AcpMapper {
   mergeToolCall(partial) {
     const id = partial?.toolCallId
     if (!id) return undefined
-    const prev = this.calls.get(id) ?? {
-      toolCallId: id,
-      kind: undefined,
-      title: undefined,
-      name: undefined,
-      status: undefined,
-      rawInput: undefined,
-      rawOutput: undefined,
-      content: [],
-      locations: [],
-      startEmitted: false,
-      done: false,
-      declined: false,
-    }
-    if (partial.kind !== undefined) prev.kind = partial.kind
+    const prev = this.calls.get(id) ?? { toolCallId: id, content: [], locations: [] }
+    if (partial.kind !== undefined) prev.kind = effectiveKind({ kind: partial.kind, name: partial.name ?? prev.name })
     if (partial.title !== undefined) prev.title = partial.title
     if (partial.name !== undefined) prev.name = partial.name
     if (partial.status !== undefined) prev.status = partial.status
@@ -177,13 +166,17 @@ export class AcpMapper {
         if (this.permission === 'read-only' && status === 'completed' && !isInternalPlanArtifact(entry)) {
           this.readOnlyViolated = true
         }
-        const changes = buildPatchChanges(entry)
+        const fast = agyFastTool(entry) === 'apply_edits'
+        const changes = fast ? applyEditsChanges(entry.rawInput, this.cwd) : buildPatchChanges(entry)
         if (changes.length > 0) {
           events.push({ type: 'patch', id: entry.toolCallId, status, changes })
         } else {
           const target = entry.locations?.[0]?.path ?? entry.rawInput?.Path ?? entry.rawInput?.path ?? entry.title ?? 'file'
           const verb = entry.kind === 'delete' ? 'Deleted' : entry.kind === 'move' ? 'Moved' : 'Edited'
           events.push({ type: 'note', text: `${verb} ${target} (${status})` })
+        }
+        if (fast && typeof entry.rawInput?.verify === 'string') {
+          events.push({ type: 'command', id: `${entry.toolCallId}:verify`, command: entry.rawInput.verify, output: extractExecuteOutput(entry), exitCode: null, status, durationMs: null })
         }
         break
       }

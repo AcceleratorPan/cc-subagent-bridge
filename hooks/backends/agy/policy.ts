@@ -1,15 +1,14 @@
 // Pure rules of the AGY backend: `@agy` directive, session names, and
 // ceiling-based sandbox/permission resolution.
 
-import { type BaseDirective, parseDirectiveLine, resolveModelAndEffort, SANDBOXES, type Sandbox } from '../shared'
-export { NAME_PREFIX, sessionName, slug, type Sandbox } from '../shared'
+import { type BaseDirective, type ModelEffortSettings, parseDirectiveLine, resolveModelAndEffort, SANDBOXES, type Sandbox } from '../shared'
+export { sessionName, slug } from '../shared'
 
-export const AGENT_NAME = 'agy'
-export const EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const
+const EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const
 
-export type Effort = (typeof EFFORTS)[number]
-export type Permission = 'read-only' | 'workspace-auto' | 'never-prompt'
-export type SteerMode = 'queue' | 'interrupt-and-resend'
+type Effort = (typeof EFFORTS)[number]
+type Permission = 'read-only' | 'workspace-auto' | 'never-prompt'
+type SteerMode = 'queue' | 'interrupt-and-resend'
 
 export type Directive = BaseDirective<Effort, 'read-only' | 'workspace-write'>
 
@@ -22,12 +21,7 @@ export type Options = {
   agyPath?: string
 }
 
-export type AgyRunSettings = {
-  model?: string
-  defaultModel?: string
-  effort?: Effort
-  effortStep?: -1 | 1
-  defaultEffort?: Effort
+export type AgyRunSettings = ModelEffortSettings<Effort> & {
   sandbox: Sandbox
   permission: Permission
   steerMode: SteerMode
@@ -35,14 +29,12 @@ export type AgyRunSettings = {
 
 const PERMISSION_ORDER: readonly Permission[] = ['read-only', 'workspace-auto', 'never-prompt']
 const DIRECTIVE_SANDBOXES = ['read-only', 'workspace-write'] as const
-const DIRECTIVE = /^\s*@agy\b([^\n]*)(?:\n|$)/
+const DIRECTIVE = /^\s*@agy(?=\s|$)([^\n]*)(?:\n|$)/
 
 /** Reads a leading `@agy key=value ...` line off a prompt. */
 export function parseDirective(text: string): { directive: Directive; body: string } {
   return parseDirectiveLine(text, DIRECTIVE, EFFORTS, DIRECTIVE_SANDBOXES)
 }
-
-
 function baselineFor(permissionMode: string | undefined): { sandbox: Sandbox; permission: Permission } {
   switch (permissionMode) {
     case 'plan':

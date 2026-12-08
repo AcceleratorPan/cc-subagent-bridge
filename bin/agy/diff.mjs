@@ -84,15 +84,19 @@ function formatHunk(oldLines, newLines, start, oldEnd, newEnd, context) {
 /** Converts an ACP edit/delete/move toolCall into unified patch change records. */
 export function buildPatchChanges(toolCall) {
   const rawInput = toolCall?.rawInput ?? {}
-  const diffItems = (toolCall?.content ?? []).filter(c => c && c.type === 'diff')
+  const locations = toolCall?.locations ?? []
+  const source = locations[0]?.path ?? rawInput.Path ?? rawInput.path ?? rawInput.file_path ?? rawInput.TargetFile
+  const destination = rawInput.Destination ?? rawInput.NewPath ?? rawInput.newPath ?? null
+  const kind = toolCall?.kind
   const changes = []
 
-  for (const item of diffItems) {
-    const filePath = item.path ?? toolCall?.locations?.[0]?.path ?? rawInput.Path ?? rawInput.path
+  for (const item of toolCall?.content ?? []) {
+    if (item?.type !== 'diff') continue
+    const filePath = item.path ?? source
     if (!filePath) continue
-    const destination = item.newPath ?? rawInput.Destination ?? rawInput.NewPath ?? rawInput.newPath ?? null
-    const movePath = destination && destination !== filePath ? destination : null
-    if (toolCall?.kind === 'delete') {
+    const target = item.newPath ?? destination
+    const movePath = target && target !== filePath ? target : null
+    if (kind === 'delete') {
       changes.push({ path: filePath, kind: 'delete', movePath: null, diff: '' })
       continue
     }
@@ -118,10 +122,14 @@ export function buildPatchChanges(toolCall) {
     }
   }
 
-  if (changes.length === 0 && toolCall?.kind === 'delete') {
-    for (const loc of toolCall?.locations ?? []) {
-      if (loc?.path) changes.push({ path: loc.path, kind: 'delete', movePath: null, diff: '' })
-    }
+  if (changes.length) return changes
+  if (kind === 'delete') {
+    const paths = locations.map(loc => loc?.path).filter(Boolean)
+    if (!paths.length && source) paths.push(source)
+    return paths.map(path => ({ path, kind: 'delete', movePath: null, diff: '' }))
+  }
+  if (kind === 'move' && source && destination && source !== destination) {
+    changes.push({ path: source, kind: 'update', movePath: destination, diff: '' })
   }
 
   return changes

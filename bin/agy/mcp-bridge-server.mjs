@@ -3,8 +3,7 @@
 // and forwarding calls to `agy-agent.mjs`'s control Unix socket.
 
 import http from 'node:http'
-import { createInterface } from 'node:readline'
-import { emit as send } from '../bridge-io.mjs'
+import { emit as send, readJsonLines } from '../bridge-io.mjs'
 import { BRIDGE_MCP_SERVER, SEND_MESSAGE_TOOL } from '../bridge-tools.mjs'
 import { VERSION } from '../bridge-version.mjs'
 
@@ -14,7 +13,7 @@ function parseSocketArg(argv) {
   return process.env.CC_BRIDGE_SOCKET || ''
 }
 
-function postSocket(socketPath, route, payload, timeoutMs = 120_000) {
+function postSocket(socketPath, route, payload) {
   return new Promise((resolve, reject) => {
     if (!socketPath) {
       reject(new Error('missing control socket path'))
@@ -48,25 +47,16 @@ function postSocket(socketPath, route, payload, timeoutMs = 120_000) {
         })
       },
     )
-    req.setTimeout(timeoutMs, () => req.destroy(new Error(`bridge call timed out after ${timeoutMs}ms`)))
+    req.setTimeout(120_000, () => req.destroy(new Error('bridge call timed out after 120000ms')))
     req.on('error', reject)
     req.end(JSON.stringify(payload))
   })
 }
 
 const socketPath = parseSocketArg(process.argv.slice(2))
-const rl = createInterface({ input: process.stdin })
 const stop = () => process.exit(0)
 process.stdout.on('error', stop)
-rl.on('close', stop)
-rl.on('line', async line => {
-  if (!line.trim()) return
-  let msg
-  try {
-    msg = JSON.parse(line)
-  } catch {
-    return
-  }
+readJsonLines(process.stdin, async msg => {
   if (msg.id === undefined) return
 
   const { id, method, params = {} } = msg
@@ -121,4 +111,4 @@ rl.on('line', async line => {
         error: { code: -32601, message: `Method not found: ${method}` },
       })
   }
-})
+}).once('close', stop)

@@ -1,20 +1,7 @@
-import type { BackendAdapter, CommandContext, FinalInfo, RunContext, ThreadInfo } from '../../core/types'
-import { agentTools, fallbackPrompt, pluginOrderLine, runFields, runIntent, showOption } from '../shared'
-import {
-  AGENT_NAME,
-  type Directive,
-  NAME_PREFIX,
-  type Options,
-  parseDirective,
-  resolveSettings,
-  roleInstructions,
-} from './policy'
-import {
-  type FinalEvent,
-  formatReport as formatCodexReport,
-  type ThreadEvent,
-  threadIdFromReport,
-} from './report'
+import type { BackendAdapter, CommandContext, RunContext, ThreadInfo } from '../../core/types'
+import { agentTools, fallbackPrompt, formatSessionRow, modelAndEffort, NAME_PREFIX, pluginOrderLine, runFields, runIntent, showOption } from '../shared'
+import { type Directive, type Options, parseDirective, resolveSettings, roleInstructions } from './policy'
+import { formatReport, reportTags, threadIdFromReport } from './report'
 
 function describeAgent(rawOptions: Record<string, unknown>): string {
   const options = rawOptions as Options
@@ -32,11 +19,12 @@ function describeAgent(rawOptions: Record<string, unknown>): string {
 
 export const codexBackend: BackendAdapter = {
   id: 'codex',
-  agentName: AGENT_NAME,
+  agentName: 'codex',
   label: 'codex',
   helperPath: 'bin/codex-agent.mjs',
   callPrefix: 'toolu_codexbridge_',
   ...agentTools,
+  reportTags,
   command: {
     name: 'codex',
     description: 'cc-subagent-bridge: codex subagent sessions of this project, the settings in force; `order` puts the bridge last',
@@ -67,18 +55,13 @@ export const codexBackend: BackendAdapter = {
   },
 
   threadNotice(thread: ThreadInfo, name: string | undefined): string {
-    const t = thread as unknown as ThreadEvent
-    const settings = [t.model, t.effort].filter(Boolean).join('/')
     return (
-      `codex session ${name ?? '(unnamed)'} (${t.resumed ? 'resumed' : 'new'}) · ${settings}` +
-      `${t.serviceTier === 'priority' ? ' · fast' : ''} · sandbox ${t.sandbox ?? '?'} · thread ${t.threadId}`
+      `codex session ${name ?? '(unnamed)'} (${thread.resumed ? 'resumed' : 'new'}) · ${modelAndEffort(thread)}` +
+      `${thread.serviceTier === 'priority' ? ' · fast' : ''} · sandbox ${thread.sandbox ?? '?'} · thread ${thread.threadId}`
     )
   },
 
-  formatReport(final: FinalInfo, thread: ThreadInfo | undefined): string {
-    return formatCodexReport(final as unknown as FinalEvent, thread as unknown as ThreadEvent | undefined)
-  },
-
+  formatReport,
   threadIdFromReport,
 
   async runCommand(ctx: CommandContext): Promise<{ text: string }> {
@@ -91,16 +74,16 @@ export const codexBackend: BackendAdapter = {
     const threads = listed.data as { id: string; name: string; model: string | null; updatedAt: number }[]
     const option = (key: keyof Options, fallback = 'inherit') => options[key] || fallback
     const lines = [
-      'cc-subagent-bridge settings (/config):',
+      'Codex settings (/config):',
       `  model ${option('model')} · effort ${option('effort')} · fast ${option('fast')} · sandbox ${option('sandbox', 'follow-claude')} · approval ${option('approval', 'follow-claude')}`,
       "codex's own config (what `inherit` means here):",
       `  model ${c.model ?? '?'} · effort ${c.effort ?? '?'} · service tier ${c.serviceTier ?? 'default'} · sandbox ${c.sandbox ?? '?'} · approval ${c.approvalPolicy ?? '?'}`,
       `codex subagent sessions in ${ctx.cwd}:`,
       ...(threads.length
-        ? threads.map(t => `  ${t.name}  ${t.id}  ${t.model ?? ''}  ${new Date(t.updatedAt * 1000).toLocaleString()}`)
+        ? threads.map(t => formatSessionRow(t.name, t.id, t.model, t.updatedAt))
         : ['  (none yet)']),
       'Open one in Codex: codex resume <name>',
-      pluginOrderLine(ctx.pluginsAfter, 'codex', 'codex'),
+      pluginOrderLine(ctx.pluginsAfter, 'codex'),
     ]
     return { text: lines.join('\n') }
   },

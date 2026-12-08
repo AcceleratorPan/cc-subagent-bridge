@@ -12,7 +12,7 @@ describe('reports', () => {
     model: 'gpt-6-astra',
     effort: 'high',
     serviceTier: 'priority',
-    sandbox: 'workspaceWrite',
+    sandbox: 'workspace-write',
     approvalPolicy: 'never',
     approvalsReviewer: 'user',
   }

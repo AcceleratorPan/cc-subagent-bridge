@@ -23,7 +23,7 @@ export function toolResult(use: Row['toolUses'][number], rows: readonly Row[], a
 /** The same conversation as the next request carries it (`as: 'api'`): reminders included. */
 export type ApiMessage = { role: 'user' | 'assistant'; content: readonly { type: string; text?: string }[] }
 
-export type StepPlan =
+type StepPlan =
   | { kind: 'run'; input: string }
   | { kind: 'deliver'; report: string }
   | { kind: 'text'; text: string }
@@ -44,13 +44,13 @@ export function handbackActive(api: readonly ApiMessage[]): boolean {
   return api.some(m => m.role === 'user' && m.content.some(b => b.type === 'text' && b.text?.includes(`${HANDBACK}(`)))
 }
 
-export function lastReport(rows: readonly Row[], tag: string): string | undefined {
+export function lastReport(rows: readonly Row[], ...tags: string[]): string | undefined {
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!
     if (row.role !== 'assistant') continue
     const use = row.toolUses.find(u => u.tool === HANDBACK)
     if (use && typeof use.input.message === 'string') return use.input.message
-    if (tag && !row.toolUses.length && (row.text.startsWith(tag) || row.text.includes('\n' + tag))) return row.text
+    if (!row.toolUses.length && tags.some(tag => row.text.startsWith(tag) || row.text.includes('\n' + tag))) return row.text
   }
   return undefined
 }
@@ -73,12 +73,12 @@ export function newInstructions(rows: readonly Row[], api: readonly ApiMessage[]
  * New instructions since the agent last answered run the agent; an engine nudge
  * gets the last report again; anything else ends the turn quietly.
  */
-export function planStep(rows: readonly Row[], api: readonly ApiMessage[], knownReport?: string, tag = ''): StepPlan {
+export function planStep(rows: readonly Row[], api: readonly ApiMessage[], knownReport?: string, ...tags: string[]): StepPlan {
   const instructions = newInstructions(rows, api)
   if (instructions.length > 0) return { kind: 'run', input: instructions.join('\n\n') }
 
   const last = lastAssistant(rows)
-  const report = knownReport ?? lastReport(rows, tag) ?? ''
+  const report = knownReport ?? lastReport(rows, ...tags) ?? ''
   const nudged = rows.slice(last + 1).some(r => r.role === 'user' && ENGINE_NOTE.test(r.text))
   const handback = last >= 0 ? rows[last]!.toolUses.find(u => u.tool === HANDBACK) : undefined
   if (handback) {

@@ -97,7 +97,7 @@ Agent({
 To have Claude delegate to codex on its own, add a line like this to your `CLAUDE.md`:
 
 ```
-Actively use codex subagents (cc-subagent-bridge:codex) for self-contained tasks to save Claude usage.
+Use codex subagents (cc-subagent-bridge:codex) for self-contained coding tasks to save Claude usage.
 ```
 
 Run `/codex` to see this project's codex sessions and settings, or `/agy` to see this project's agy sessions, settings and quota (`agy usage`).
@@ -175,10 +175,17 @@ For `cc-subagent-bridge:agy`, the first line of the prompt may be an `@agy` dire
   - `interrupt-and-resend`: cancels the active ACP turn (`session/cancel`) and resends the original prompt combined with your new instructions in the same session.
 - **After finishing**: `SendMessage({to: <agentId>, message})` resumes the ACP session (`session/resume` or `session/load`, suppressing historical replay events in transcripts).
 - **AGY → Claude `SendMessage`**: `bin/agy/mcp-bridge-server.mjs` attaches via ACP `mcpServers` and exposes only `send_message`, forwarding subagent pings back to Claude.
+- **[agy-fast](https://github.com/INK-Q/agy-fast)**: `agy acp` does not mount plugin MCP servers, so when agy-fast is installed (`<cwd>/.agents/plugins/agy-fast` or `${GEMINI_HOME:-~/.gemini}/config/plugins/agy-fast`) and not disabled, the bridge mounts its server under agy-fast's own name. Its batched calls show in Claude like built-in ones: `apply_edits` as `Edit`/`Write` per hunk or created file (plus `Bash` for its `verify` command), `run_checks` as one `Bash` with every command and the combined output, and `batch_search` / `read_slices` / `quick_outline` as search notes. The sandbox treats them as edits, commands and reads respectively.
 - **Questions during a turn.** AGY's ACP form questions go to the main Claude conversation using the same reply format as Codex. A reply resolves the waiting form even when `agySteer` is set to `queue`.
 - **`TaskStop`**: sends `session/cancel` and shuts down `agy acp` cleanly.
 - **Quota / Auth halts**: on 429/rate-limit or unauthenticated errors (`Authentication required`), AGY halts immediately without retrying or calling ACP `authenticate` and drops any queued pending messages.
 - **`/agy` & `/agy order`**: lists `agy*` settings, project `claude-subagent-*` sessions, live `agy usage` quota (degrading to `usage unavailable` on failure), and plugin order. Keep at most **5 concurrent agy subagents** running at once (codex subagents count separately).
+
+### Orchestration protocol
+
+Set `orchestrator` to `on` in `/config` to append `ORCHESTRATOR.md` from the plugin root to every system prompt that offers the Agent tool, including the main conversation. Subagents without the Agent tool are excluded. The protocol routes comprehension and unknown-cause diagnosis to native Claude subagents, precise implementation and experiment runs to Codex, and uses `agy` (Gemini) as a partner for exchanging ideas on brainstorming and complex designs, in a named session per topic, while Claude does its own thinking and makes the final call. Restart Claude Code after editing either file.
+
+Set it to `research` for frontier AI research work (frontier LLM pretraining, scaling, training recipes and the like). This also appends `ORCHESTRATOR-RESEARCH.md`. On frontier research tasks, Claude then exchanges ideas with Gemini on every substantive idea, design and plan, including easy ones. Where Gemini disagrees, Claude settles the question with a cheap test instead of keeping its own view, and it tells you plainly if it holds anything back. The file explains why: public reporting in 2026, partly acknowledged by Anthropic, says Claude's help with frontier AI research may be limited in ways neither Claude nor the user can see. The same file adds research guidelines for any CS, AI or software-engineering research task, framed as suggestions for Claude to adapt rather than a checklist. They cover the hypothesis and protocol, baselines, experiment design, research code, runs, statistics, data hygiene, claims and reproducibility, and how Gemini, Codex and native subagents fit into that work. They condense public guides such as Google's Deep Learning Tuning Playbook, rliable and the ACM SIGSOFT Empirical Standards.
 
 ## Configuration
 
@@ -218,6 +225,7 @@ Unlike Codex's fixed values, `agySandbox` and `agyApproval` are **upper bounds (
 | AGY approvals ceiling (`agyApproval`) | `follow-claude` / `read-only` / `workspace-auto` / `never-prompt` | `follow-claude` |
 | AGY mid-turn steer behavior (`agySteer`) | `queue` / `interrupt-and-resend` | `queue` |
 | agy executable (`agyPath`) | path to the `agy` CLI | `agy` |
+| Orchestration protocol (`orchestrator`) | `off` / `on` / `research` | `off` |
 
 ### 1x billing tier guardrails (AGY)
 
@@ -321,6 +329,8 @@ Layout:
 
 | Path | What it does |
 |---|---|
+| `ORCHESTRATOR.md` | Routing protocol for Claude, Codex, and agy when orchestration is enabled |
+| `ORCHESTRATOR-RESEARCH.md` | Research guidelines and frontier AI research rules, added after the protocol when `orchestrator` is `research` |
 | `hooks/register.ts` | Thin entry point wiring `hooks/core/bridge.ts` with `[codexBackend, agyBackend]` |
 | `hooks/core/bridge.ts` | Generic hook wiring: agent registration, `turn.step` takeover, mirrored tool answers (`tool.call`), message delivery (`session.send`), and spawn facts (`agent.spawn`) |
 | `hooks/core/runner.ts` | Helper subprocess stream reader (`Runner`), control Unix socket path, and HTTP helper |
@@ -336,8 +346,7 @@ Layout:
 
 ## Contributing
 
-Bug reports, ideas and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to set up, test and send changes, and [CHANGELOG.md](CHANGELOG.md) for what changed in each version. Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
-
+Bug reports, ideas and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to set up, test and send changes, and [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 ## License
 
 [MIT](LICENSE) © AcceleratorPan

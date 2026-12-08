@@ -1,6 +1,6 @@
 {
   "name": "cc-subagent-bridge",
-  "version": "0.4.1",
+  "version": "5.0.0",
   "description": "Use OpenAI Codex and Google Antigravity (agy) as Claude Code subagents through the native Agent, SendMessage, ListAgents and TaskStop tools.",
   "author": { "name": "AcceleratorPan", "url": "https://github.com/AcceleratorPan" },
   "homepage": "https://github.com/AcceleratorPan/cc-subagent-bridge",
@@ -87,6 +87,13 @@
       "title": "agy executable",
       "description": "Path to the agy CLI, or a name found on PATH.",
       "default": "agy"
+    },
+    "orchestrator": {
+      "type": "string",
+      "title": "Orchestration protocol",
+      "description": "off: leave the system prompt alone. on: add ORCHESTRATOR.md (how Claude routes work between its own subagents, codex and agy) to the main conversation's system prompt. research: also add ORCHESTRATOR-RESEARCH.md, with research guidelines for CS, AI and software-engineering work, and Gemini on every substantive idea in frontier AI research.",
+      "options": ["off", "on", "research"],
+      "default": "off"
     }
   }
 }

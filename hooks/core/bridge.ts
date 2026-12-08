@@ -1,21 +1,14 @@
 import type { Register, TurnStepChunk, TurnStepResult, TurnUsage } from 'claude-code'
-import { commandInput, type CommandEvent, type MirroredCall, mirrorCommand, mirrorPatch, type PatchEvent } from './mirror'
+import { commandInput, commandResult, type CommandEvent, type MirroredCall, mirrorCommand, mirrorPatch, type PatchEvent } from './mirror'
 import { movedLast, pluginsAfter } from './order'
 import { dataDirectory, loadSavedAgent, saveAgent, type SavedAgent } from './persistence'
 import { controlSocket, helperArgv, post, Runner } from './runner'
 import { type ApiMessage, HANDBACK, handbackActive, lastReport, newInstructions, planStep, type Row, toolResult } from './step'
-import type { $, BackendAdapter, FinalInfo, HelperEvent, SpawnFacts, StepAnswer, ThreadInfo } from './types'
-
-type UsagePayload = {
-  inputTokens: number
-  cachedInputTokens: number
-  outputTokens: number
-  reasoningOutputTokens?: number
-  cacheWriteInputTokens?: number
-}
+import type { $, BackendAdapter, FinalInfo, HelperEvent, SpawnFacts, ThreadInfo, TokenUsage } from './types'
 
 type OutboundCall = { callId: string } | { questionId: string }
 type SteerResult = 'steered' | 'pending' | 'unconfirmed' | 'stopped'
+type ToolUse = { name: string; input: unknown }
 
 // What a bridged agent carries between its steps and turns.
 type AgentState = {
@@ -48,9 +41,8 @@ type AgentState = {
 type BridgeState = {
   options: Record<string, unknown>
   adapters: readonly BackendAdapter[]
-  byId: Map<string, BackendAdapter>
   states: Map<string, AgentState>
-  spawns: Map<string, SpawnFacts>
+  spawns: Map<string, SpawnFacts & { adapter: BackendAdapter }>
   spawnRegistrations: Map<string, Promise<void>>
   spawnWaiters: Map<string, { ready: Promise<void>; resolve: () => void }>
   agentEfforts: Map<string, string>
@@ -64,7 +56,6 @@ function createBridgeState(options: Record<string, unknown>, adapters: readonly 
   return {
     options,
     adapters,
-    byId: new Map(adapters.map(a => [a.id, a])),
     states: new Map(),
     spawns: new Map(),
     spawnRegistrations: new Map(),
@@ -113,6 +104,16 @@ function* endWithText(
   return { turnId: e.turnId, index: e.index, answer: text, toolUses: [], stopReason: 'end_turn', usage: null }
 }
 
+function* emitTool(index: number, id: string, name: string, input: unknown): Generator<TurnStepChunk> {
+  yield { kind: 'tool', index, id, name }
+  yield { kind: 'input', index, json: JSON.stringify(input) }
+}
+
+function* endWithTools(e: { turnId: string; index: number }, toolUses: ToolUse[], answer = '', usage: TurnUsage | null = null): Generator<TurnStepChunk, TurnStepResult> {
+  yield { kind: 'stop', stopReason: 'tool_use', usage }
+  return { turnId: e.turnId, index: e.index, answer, toolUses, stopReason: 'tool_use', usage: null }
+}
+
 // The first step of a fresh agent can run before its `agent.spawn` hook has
 // heard the agent's id: give that hook a moment.
 async function awaitSpawn($: $, ctx: BridgeState, agentId: string) {
@@ -134,14 +135,15 @@ async function resolveAgent($: $, ctx: BridgeState, agentId: string): Promise<{ 
   const registration = ctx.spawnRegistrations.get(agentId)
   if (registration) await registration
   if (ctx.otherAgents.has(agentId)) return undefined
-  let spawned = ctx.spawns.get(agentId)
-  if (spawned) {
-    const adapter = ctx.byId.get(spawned.backend)
-    return adapter && { adapter, description: spawned.description }
-  }
+  const spawned = ctx.spawns.get(agentId)
+  if (spawned) return spawned
   const state = ctx.states.get(agentId)
   if (state?.description !== undefined) return { adapter: state.backend, description: state.description }
   const info = (await $.agent.list()).find(a => a.id === agentId)
+  const registered = ctx.spawnRegistrations.get(agentId)
+  if (registered) await registered
+  const latest = ctx.spawns.get(agentId)
+  if (latest || ctx.otherAgents.has(agentId)) return latest
   if (info) {
     const adapter = adapterForType($, ctx, info.type)
     if (adapter) {
@@ -154,16 +156,13 @@ async function resolveAgent($: $, ctx: BridgeState, agentId: string): Promise<{ 
     return undefined
   }
   await awaitSpawn($, ctx, agentId)
-  spawned = ctx.spawns.get(agentId)
-  if (!spawned) return undefined
-  const adapter = ctx.byId.get(spawned.backend)
-  return adapter && { adapter, description: spawned.description }
+  return ctx.spawns.get(agentId)
 }
 
 async function loadState($: $, ctx: BridgeState, agentId: string, adapter: BackendAdapter, rows: readonly Row[]): Promise<AgentState> {
   const state = stateOf(ctx, agentId, adapter)
   if (state.stored === undefined) {
-    const nativeReport = lastReport(rows, adapter.reportTag)
+    const nativeReport = lastReport(rows, ...adapter.reportTags)
     const directory = await (ctx.dataDir ??= dataDirectory($).catch(err => { ctx.dataDir = undefined; throw err }))
     const { saved, report } = await loadSavedAgent($, directory, agentId, adapter.id, adapter === ctx.adapters[0], nativeReport,
       () => notice($, agentId, `Could not read the saved ${adapter.label} report for recovery.`))
@@ -282,7 +281,7 @@ async function startRun(
   const queue = state.pending
   await state.stopping
   await awaitSpawn($, ctx, agentId)
-  const facts = ctx.spawns.get(agentId) ?? { backend: adapter.id, description }
+  const facts: SpawnFacts = ctx.spawns.get(agentId) ?? { description }
   const cwd = facts.cwd ?? state.cwd ?? (await $.session.cwd())
   const socket = await controlSocket($)
   if (signal.aborted || state.pending !== queue) throw new Error('aborted')
@@ -363,7 +362,7 @@ function stopRun(ctx: BridgeState, agentId: string, state: AgentState) {
   }
 }
 
-function addUsage(state: AgentState, last: UsagePayload) {
+function addUsage(state: AgentState, last: TokenUsage) {
   const into = state.usage ?? { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: '' }
   into.input_tokens += Math.max(0, last.inputTokens - last.cachedInputTokens)
   into.cache_read_input_tokens += last.cachedInputTokens
@@ -382,7 +381,7 @@ function takeUsage(state: AgentState): TurnUsage | null {
 const callId = (adapter: BackendAdapter) =>
   `${adapter.callPrefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
 
-const messageSummary = (summary: unknown, text: string) => String(summary || text.split('\n')[0]!.slice(0, 80))
+const messageSummary = (summary: unknown, text: string) => String(summary || text.slice(0, 80).split('\n', 1)[0])
 
 /**
  * Streams the running backend turn into this step: messages as text,
@@ -397,17 +396,16 @@ async function* streamRun(
   agentId: string,
   state: AgentState,
   viaHandback: boolean,
-): StepAnswer {
+): AsyncGenerator<TurnStepChunk, TurnStepResult> {
   const adapter = state.backend
   let index = 0
   let started = false
   let outbound = false
-  const toolUses: { name: string; input: unknown }[] = []
+  const toolUses: ToolUse[] = []
   let text = ''
-  const yieldTool = function* (name: string, input: unknown, id = callId(adapter)): Generator<TurnStepChunk, string> {
-    yield { kind: 'tool', index, id, name }
-    yield { kind: 'input', index, json: JSON.stringify(input) }
-    index++
+  const yieldTool = function* (name: string, input: unknown): Generator<TurnStepChunk, string> {
+    const id = callId(adapter)
+    yield* emitTool(index++, id, name, input)
     toolUses.push({ name, input })
     return id
   }
@@ -416,8 +414,7 @@ async function* streamRun(
     const runner = state.runner
     if (!runner || signal.aborted) throw new Error('aborted')
     const events = await runner.take(signal)
-    let final: FinalInfo | undefined
-    let failure: string | undefined
+    let terminal: HelperEvent | undefined
     for (let i = 0; i < events.length; i++) {
       if (state.runner !== runner || signal.aborted) throw new Error('aborted')
       const event = events[i]!
@@ -511,15 +508,12 @@ async function* streamRun(
         case 'call': {
           const args = (event.arguments ?? {}) as Record<string, unknown>
           const tool = adapter.outboundTools[String(event.tool)]
-          if (!tool) {
+          if (tool !== 'SendMessage') {
             await post($, runner.socket, '/tool-result', { callId: event.callId, text: `Unknown tool ${event.tool}`, isError: true })
             break
           }
           const message = String(args.message ?? '')
-          const input =
-            tool === 'SendMessage'
-              ? { to: String(args.to || 'main'), message, summary: messageSummary(args.summary, message) }
-              : {}
+          const input = { to: String(args.to || 'main'), message, summary: messageSummary(args.summary, message) }
           const id = yield* yieldTool(tool, input)
           state.calls.set(id, { callId: String(event.callId) })
           outbound = true
@@ -529,34 +523,30 @@ async function* streamRun(
           await notice($, agentId, `Claude → ${adapter.label}: ${String(event.text ?? '')}`)
           break
         case 'usage':
-          addUsage(state, event.last as UsagePayload)
+          addUsage(state, event.last as TokenUsage)
           break
         case 'final':
-          final = event as unknown as FinalInfo
-          break
         case 'error':
-          failure = String(event.message)
+          terminal = event
           break
       }
-      if (final || failure) {
+      if (terminal) {
         runner.putBack(events.slice(i + 1))
         break
       }
     }
 
     if (state.runner !== runner || signal.aborted) throw new Error('aborted')
-    const ended = final !== undefined || failure !== undefined || (runner.ended && events.length === 0)
     if (toolUses.length > 0) {
       // The report waits until the engine has run these calls.
-      if (final) runner.putBack([final as unknown as HelperEvent])
-      if (failure) runner.putBack([{ type: 'error', message: failure }])
-      yield { kind: 'stop', stopReason: 'tool_use', usage: takeUsage(state) }
-      return { turnId: e.turnId, index: e.index, answer: text, toolUses, stopReason: 'tool_use', usage: null }
+      if (terminal) runner.putBack([terminal])
+      return yield* endWithTools(e, toolUses, text, takeUsage(state))
     }
-    if (!ended) continue
+    if (!terminal && (!runner.ended || events.length > 0)) continue
 
     // Resolve instructions already sent to the helper before deciding whether
     // this report needs a follow-up. Later instructions go straight to its queue.
+    const final = terminal?.type === 'final' ? terminal as unknown as FinalInfo : undefined
     const completed = final?.status === 'completed' && !final.halt
     if (completed) {
       let steering: AgentState['steering']
@@ -573,7 +563,7 @@ async function* streamRun(
     let report = adapter.formatReport(final ?? {
       status: 'failed',
       text: '',
-      error: [failure ?? 'the helper ended without a result', runner.stderr.trim()].filter(Boolean).join('\n\n'),
+      error: [terminal ? String(terminal.message) : 'the helper ended without a result', runner.stderr.trim()].filter(Boolean).join('\n\n'),
     }, thread)
     if (state.carried) report = `${state.carried}\n\n---\n\n${report}`
     const unconfirmed = runner.unconfirmedSteers + Number(runner.steerInFlight)
@@ -609,10 +599,8 @@ async function* streamRun(
     state.pending = []
     const usage = takeUsage(state)
     if (viaHandback) {
-      const input = { message: report }
-      yield* yieldTool(HANDBACK, input)
-      yield { kind: 'stop', stopReason: 'tool_use', usage }
-      return { turnId: e.turnId, index: e.index, answer: text, toolUses, stopReason: 'tool_use', usage: null }
+      yield* yieldTool(HANDBACK, { message: report })
+      return yield* endWithTools(e, toolUses, text, usage)
     }
     return yield* endWithText(e, index, report, usage)
   }
@@ -624,17 +612,17 @@ async function answerMirrored($: $, ctx: BridgeState, e: { tool_use_id: string; 
   if (call) {
     ctx.mirrored.delete(e.tool_use_id)
     if ('answer' in call) return call.answer
-    const state = ctx.states.get(call.agentId)
-    state?.started.delete(call.item)
+    const state = ctx.states.get(call.agentId)!
+    state.started.delete(call.item)
     try {
-      const found = await state?.runner?.takeCommand(call.item, signal)
+      const found = await state.runner?.takeCommand(call.item, signal)
       if (found === 'waiting-for-message') {
         // Leave the question for the next native step. Its answer may be needed before Bash can finish.
-        return { result: { stdout: 'The backend command is still running. Its result will follow.', stderr: '', interrupted: false } }
+        return commandResult('The backend command is still running. Its result will follow.')
       }
       return found
-        ? mirrorCommand(found as unknown as CommandEvent, state!.backend.label).answer
-        : { deny: `${state?.backend.label ?? 'bridge'} stopped before this command finished` }
+        ? mirrorCommand(found as unknown as CommandEvent, state.backend.label).answer
+        : { deny: `${state.backend.label} stopped before this command finished` }
     } catch (err) {
       if (signal.aborted) return { deny: 'Interrupted' }
       throw err
@@ -697,6 +685,21 @@ export const registerBridge = (
     return next(e)
   })
 
+  if (ctx.options.orchestrator === 'on' || ctx.options.orchestrator === 'research') {
+    const files = ctx.options.orchestrator === 'research'
+      ? ['ORCHESTRATOR.md', 'ORCHESTRATOR-RESEARCH.md']
+      : ['ORCHESTRATOR.md']
+    let protocol: Promise<string[]> | undefined
+    on('prompt.compose', async ($, e, next) => {
+      // Only prompts that can delegate get the protocol: the main conversation, not Explore and the other subagents that lack the Agent tool.
+      if (!e.tools.includes('Agent')) return next(e)
+      const result = await next(e)
+      protocol ??= Promise.all(files.map((file) => $.fs.read(`${$.plugin.root}/${file}`)))
+      const text = (await protocol).join('\n\n')
+      return { sections: [...result.sections, { id: 'cc-subagent-bridge:orchestrator', text, scope: 'session' }] }
+    })
+  }
+
   // The Agent call's own `effort` ("lower" and "higher" included), which the
   // subagent's loop only knows resolved for a Claude model.
   on('tool.call', { tool: 'Agent' }, async ($, e, next) => {
@@ -739,7 +742,7 @@ export const registerBridge = (
       if (adapter && !ctx.otherAgents.has(agentId)) {
         const known = ctx.spawns.get(agentId)
         ctx.spawns.set(agentId, {
-          backend: adapter.id,
+          adapter,
           description: info?.description || e.description || known?.description || '',
           permissionMode: e.permissionMode ?? known?.permissionMode,
           cwd: info?.cwd ?? e.cwd ?? known?.cwd,
@@ -795,7 +798,6 @@ export const registerBridge = (
 
     let state = ctx.states.get(agentId)
     let queue = state?.pending
-    let viaHandback = false
     try {
       const known = state
       const sameTurn = !!known?.runner && known.turnId === e.turnId
@@ -811,7 +813,8 @@ export const registerBridge = (
       const [rawRows, api] = await Promise.all([readHistory(), readHistory('api')])
       const rows = rawRows as readonly Row[]
       const messages = api as readonly ApiMessage[]
-      viaHandback = (sameTurn && !!known.handback) || handbackActive(messages)
+      const viaHandback = (sameTurn && !!known.handback) || handbackActive(messages)
+      const wasLoaded = state?.stored !== undefined
       state = await loadState($, ctx, agentId, agent.adapter, rows)
       queue ??= state.pending
       if (next.signal.aborted || state.pending !== queue) throw new Error('aborted')
@@ -829,7 +832,8 @@ export const registerBridge = (
         return yield* streamRun($, ctx, e, next.signal, agentId, state, viaHandback)
       }
 
-      const plan = planStep(rows, messages, state.report, agent.adapter.reportTag)
+      // loadState already searched the transcript when it first loaded this agent.
+      const plan = planStep(rows, messages, state.report ?? (wasLoaded ? undefined : ''), ...agent.adapter.reportTags)
       if (plan.kind === 'run') {
         state.live = true
         const input = [plan.input, ...state.pending.splice(0)].join('\n\n')
@@ -839,10 +843,8 @@ export const registerBridge = (
       state.live = false
       if (plan.kind === 'deliver' && viaHandback) {
         const input = { message: plan.report }
-        yield { kind: 'tool', index: 0, id: callId(agent.adapter), name: HANDBACK }
-        yield { kind: 'input', index: 0, json: JSON.stringify(input) }
-        yield { kind: 'stop', stopReason: 'tool_use', usage: null }
-        return { turnId: e.turnId, index: e.index, answer: '', toolUses: [{ name: HANDBACK, input }], stopReason: 'tool_use', usage: null }
+        yield* emitTool(0, callId(agent.adapter), HANDBACK, input)
+        return yield* endWithTools(e, [{ name: HANDBACK, input }])
       }
       const text = (plan.kind === 'deliver' ? plan.report : plan.text) || 'Report delivered.'
       return yield* endWithText(e, 0, text)
@@ -879,7 +881,7 @@ export const registerBridge = (
         const userSettings = (await $.settings.read({ source: 'user' })) as { enabledPlugins?: Record<string, unknown> }
         const after = pluginsAfter(userSettings?.enabledPlugins ?? {}, $.plugin.name)
         const cwd = await $.session.cwd()
-        const runHelper = async (op: string, payload: Record<string, unknown>, timeoutMs = 60_000): Promise<HelperEvent[]> => {
+        const runHelper = async (op: string, payload: Record<string, unknown>, timeoutMs: number): Promise<HelperEvent[]> => {
           const ran = await $.process.run(helperArgv($, adapter), {
             stdin: JSON.stringify({ op, ...payload }),
             timeoutMs,
@@ -903,7 +905,7 @@ export const registerBridge = (
           }
           return events
         }
-        return await adapter.runCommand({ options: ctx.options, args: e.args, cwd, runHelper, pluginsAfter: after })
+        return await adapter.runCommand({ options: ctx.options, cwd, runHelper, pluginsAfter: after })
       } catch (err) {
         return { text: `${adapter.label}: ${err instanceof Error ? err.message : String(err)}`, exitCode: 1 }
       }

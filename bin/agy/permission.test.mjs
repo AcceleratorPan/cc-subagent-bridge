@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { decidePermission, isBridgeSendMessage, isInsideCwd } from './permission.mjs'
+import { arePathsInsideCwd, decidePermission, isBridgeSendMessage } from './permission.mjs'
 
 const STD_OPTS = [
   { optionId: 'o1', name: 'Always Allow', kind: 'allow_always' },
@@ -90,11 +90,11 @@ describe('decidePermission', () => {
       fs.mkdirSync(outsideChild)
       fs.symlinkSync(outsideChild, linkInside)
       fs.symlinkSync(path.join(outsideDir, 'missing.txt'), path.join(dir, 'dangling'))
-      assert.equal(isInsideCwd(path.join(dir, 'some-new-file.txt'), fs.realpathSync(dir)), true)
-      assert.equal(isInsideCwd('..notes', dir), true)
-      assert.equal(isInsideCwd(path.join(linkInside, 'new.txt'), dir), false)
-      assert.equal(isInsideCwd('escape-link/../new.txt', dir), false)
-      assert.equal(isInsideCwd('dangling', dir), false)
+      assert.equal(arePathsInsideCwd([path.join(dir, 'some-new-file.txt')], fs.realpathSync(dir)), true)
+      assert.equal(arePathsInsideCwd(['..notes'], dir), true)
+      assert.equal(arePathsInsideCwd([path.join(linkInside, 'new.txt')], dir), false)
+      assert.equal(arePathsInsideCwd(['escape-link/../new.txt'], dir), false)
+      assert.equal(arePathsInsideCwd(['dangling'], dir), false)
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
       fs.rmSync(outsideDir, { recursive: true, force: true })

@@ -1,16 +1,16 @@
-import type { RunContext, RunIntent } from '../core/types'
+import type { RunContext, RunIntent, ThreadInfo, TokenUsage } from '../core/types'
 
 export const NAME_PREFIX = 'claude-subagent-'
+export const REPORT_TAG = '[cc-subagent-bridge]'
 export const SANDBOXES = ['read-only', 'workspace-write', 'danger-full-access'] as const
 export type Sandbox = (typeof SANDBOXES)[number]
 
 export const agentTools = {
-  reportTag: '[cc-subagent-bridge]',
   agentTools: ['Bash', 'Edit', 'Write', 'SendMessage'],
   outboundTools: { send_message: 'SendMessage' },
 } as const
 
-export const isSet = (value: string | undefined): value is string => value !== undefined && value !== '' && value !== 'inherit'
+const isSet = (value: string | undefined): value is string => value !== undefined && value !== '' && value !== 'inherit'
 export const showOption = (value: string | undefined, fallback: string): string => (isSet(value) ? value : fallback)
 
 export type BaseDirective<E extends string, S extends Sandbox = Sandbox> = {
@@ -68,8 +68,9 @@ export function resolveModelAndEffort<E extends string>(
   },
 ): ModelEffortSettings<E> {
   const settings: ModelEffortSettings<E> = {}
+  const defaultModel = input.defaultModel?.trim()
   if (input.directiveModel) settings.model = input.directiveModel
-  else if (isSet(input.defaultModel)) settings.defaultModel = input.defaultModel.trim()
+  else if (isSet(defaultModel)) settings.defaultModel = defaultModel
 
   if (isSet(input.defaultEffort) && (efforts as readonly string[]).includes(input.defaultEffort)) {
     settings.defaultEffort = input.defaultEffort as E
@@ -118,8 +119,22 @@ export function runFields(ctx: RunContext) {
 
 const tokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n))
 
-export function sessionUsage(usage: { inputTokens: number; cachedInputTokens: number; outputTokens: number }): string {
-  return `session tokens ${tokens(usage.inputTokens)} in (${tokens(usage.cachedInputTokens)} cached) / ${tokens(usage.outputTokens)} out`
+export function sessionUsage(usage: TokenUsage, scope = 'session'): string {
+  return `${scope} tokens ${tokens(usage.inputTokens)} in (${tokens(usage.cachedInputTokens)} cached) / ${tokens(usage.outputTokens)} out`
+}
+
+export function modelAndEffort(thread: ThreadInfo): string {
+  return [thread.model, thread.effort].filter(Boolean).join('/')
+}
+
+export function lastFooterId(report: string | undefined, footer: RegExp): string | undefined {
+  let id: string | undefined
+  for (const match of (report ?? '').matchAll(footer)) id = match[1]
+  return id
+}
+
+export function formatSessionRow(name: string, id: string, model: string | null, updatedAt: number): string {
+  return `  ${name}  ${id}  ${model ?? ''}  ${new Date(updatedAt * 1000).toLocaleString()}`
 }
 
 export function formatReportBody(label: string, final: { status: string; text?: unknown; error?: unknown; halt?: boolean }): string {
@@ -138,8 +153,8 @@ export function fallbackPrompt(title: string, label: string, cli: string): strin
   )
 }
 
-export function pluginOrderLine(after: readonly string[], label: string, command: string): string {
+export function pluginOrderLine(after: readonly string[], label: string): string {
   return after.length === 0
     ? `Plugin order: cc-subagent-bridge comes last, so every mod sees ${label} tool calls.`
-    : `Plugin order: ${after.join(', ')} come after cc-subagent-bridge and see no ${label} tool calls; /${command} order moves it last.`
+    : `Plugin order: ${after.join(', ')} come after cc-subagent-bridge and see no ${label} tool calls; /${label} order moves it last.`
 }

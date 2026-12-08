@@ -10,7 +10,7 @@ function makeCtx(input: string, overrides: Partial<RunContext> = {}): RunContext
     options: {},
     intent,
     rawInput: input,
-    facts: { backend: 'codex', description: 'Fix build script', permissionMode: 'default', effort: 'high' },
+    facts: { description: 'Fix build script', permissionMode: 'default', effort: 'high' },
     description: 'Fix build script',
     cwd: '/repo',
     socket: '/tmp/cc-subagent-bridge/agent_1.sock',
@@ -89,20 +89,20 @@ describe('codexBackend.buildRunRequest snapshots', () => {
   })
 
   test('maps permissionMode plan, auto, default and bypassPermissions', () => {
-    expect(codexBackend.buildRunRequest(makeCtx('x', { facts: { backend: 'codex', description: 'd', permissionMode: 'plan' } }))).toMatchObject({
+    expect(codexBackend.buildRunRequest(makeCtx('x', { facts: { description: 'd', permissionMode: 'plan' } }))).toMatchObject({
       sandbox: 'read-only',
       approvalPolicy: 'never',
     })
-    expect(codexBackend.buildRunRequest(makeCtx('x', { facts: { backend: 'codex', description: 'd', permissionMode: 'auto' } }))).toMatchObject({
+    expect(codexBackend.buildRunRequest(makeCtx('x', { facts: { description: 'd', permissionMode: 'auto' } }))).toMatchObject({
       sandbox: 'workspace-write',
       approvalPolicy: 'on-request',
       approvalsReviewer: 'auto_review',
     })
-    expect(codexBackend.buildRunRequest(makeCtx('x', { facts: { backend: 'codex', description: 'd', permissionMode: 'default' } }))).toMatchObject({
+    expect(codexBackend.buildRunRequest(makeCtx('x', { facts: { description: 'd', permissionMode: 'default' } }))).toMatchObject({
       sandbox: 'workspace-write',
       approvalPolicy: 'never',
     })
-    expect(codexBackend.buildRunRequest(makeCtx('x', { facts: { backend: 'codex', description: 'd', permissionMode: 'bypassPermissions' } }))).toMatchObject({
+    expect(codexBackend.buildRunRequest(makeCtx('x', { facts: { description: 'd', permissionMode: 'bypassPermissions' } }))).toMatchObject({
       sandbox: 'danger-full-access',
       approvalPolicy: 'never',
     })
@@ -125,11 +125,11 @@ describe('codexBackend notices and prompts', () => {
           model: 'gpt-6-astra',
           effort: 'high',
           serviceTier: 'priority',
-          sandbox: 'workspaceWrite',
+          sandbox: 'workspace-write',
         },
         'claude-subagent-auth-fix',
       ),
-    ).toBe('codex session claude-subagent-auth-fix (new) · gpt-6-astra/high · fast · sandbox workspaceWrite · thread 01900000-0000-7000-8000-000000000001')
+    ).toBe('codex session claude-subagent-auth-fix (new) · gpt-6-astra/high · fast · sandbox workspace-write · thread 01900000-0000-7000-8000-000000000001')
 
     expect(
       codexBackend.threadNotice(
@@ -161,7 +161,6 @@ test('/codex reads settings and sessions in one helper call', async () => {
   const result = await codexBackend.runCommand({
     options: { codexPath: '/bin/codex', effort: 'high' },
     cwd: '/repo',
-    args: '',
     pluginsAfter: ['other-plugin'],
     async runHelper(...args) {
       calls.push(args)

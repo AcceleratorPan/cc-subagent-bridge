@@ -2,13 +2,12 @@
 // the plugin's options, the directive, the Agent call and Claude's
 // permission mode turn into the settings of a codex run.
 
-import { type BaseDirective, parseDirectiveLine, resolveModelAndEffort, SANDBOXES, type Sandbox } from '../shared'
-export { NAME_PREFIX, sessionName, slug, type Sandbox } from '../shared'
+import { type BaseDirective, type ModelEffortSettings, parseDirectiveLine, resolveModelAndEffort, SANDBOXES, type Sandbox } from '../shared'
+export { sessionName, slug } from '../shared'
 
-export const AGENT_NAME = 'codex'
-export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const
 
-export type Effort = (typeof EFFORTS)[number]
+type Effort = (typeof EFFORTS)[number]
 
 export type Directive = BaseDirective<Effort> & {
   fast?: boolean
@@ -29,19 +28,14 @@ export type Options = {
  * `defaultModel` and `defaultEffort` come from the options and apply only
  * when a new codex session starts, so a resumed one keeps its own.
  */
-export type RunSettings = {
-  model?: string
-  defaultModel?: string
-  effort?: Effort
-  effortStep?: -1 | 1
-  defaultEffort?: Effort
+type RunSettings = ModelEffortSettings<Effort> & {
   serviceTier?: 'priority' | 'default'
   sandbox?: Sandbox
   approvalPolicy?: 'never' | 'on-request'
   approvalsReviewer?: 'user' | 'auto_review'
 }
 
-const DIRECTIVE = /^\s*@codex\b([^\n]*)(?:\n|$)/
+const DIRECTIVE = /^\s*@codex(?=\s|$)([^\n]*)(?:\n|$)/
 
 /** Reads a leading `@codex key=value ...` line off a prompt. */
 export function parseDirective(text: string): { directive: Directive; body: string } {

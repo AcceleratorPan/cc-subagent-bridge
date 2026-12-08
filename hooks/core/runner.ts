@@ -9,7 +9,9 @@ import type { $, BackendAdapter, HelperEvent, ThreadInfo } from './types'
 export class Runner {
   private queue: HelperEvent[] = []
   private buffer = ''
-  private pieces: AsyncIterator<ProcessSpawnChunk>
+  private readonly pieces: AsyncIterator<ProcessSpawnChunk>
+  // A cancelled tool wait must leave its pending chunk available to the next step.
+  private pending?: Promise<IteratorResult<ProcessSpawnChunk>>
   private cancellation?: Promise<void>
   ready = false
   ended = false
@@ -33,10 +35,10 @@ export class Runner {
       this.stderr = (this.stderr + piece.text).slice(-2000)
       return
     }
-    this.buffer += piece.text
+    const data = this.buffer + piece.text
     let start = 0
-    for (let nl = this.buffer.indexOf('\n'); nl >= 0; nl = this.buffer.indexOf('\n', start)) {
-      const line = this.buffer.slice(start, nl)
+    for (let nl = data.indexOf('\n', this.buffer.length); nl >= 0; nl = data.indexOf('\n', start)) {
+      const line = data.slice(start, nl)
       start = nl + 1
       let event: HelperEvent
       try {
@@ -51,7 +53,7 @@ export class Runner {
         this.queue.push(event)
       }
     }
-    if (start > 0) this.buffer = this.buffer.slice(start)
+    this.buffer = data.slice(start)
   }
 
   private async pull(signal: AbortSignal) {
@@ -63,7 +65,8 @@ export class Runner {
     })
     aborted.catch(() => undefined)
     try {
-      const pulled = await Promise.race([this.pieces.next(), aborted])
+      const pulled = await Promise.race([this.pending ??= this.pieces.next(), aborted])
+      this.pending = undefined
       if (pulled.done) this.ended = true
       else this.read(pulled.value)
     } catch (err) {
@@ -78,7 +81,9 @@ export class Runner {
   /** Every event so far, waiting for one when there is none; [] once the helper ended. */
   async take(signal: AbortSignal): Promise<HelperEvent[]> {
     while (this.queue.length === 0 && !this.ended) await this.pull(signal)
-    return this.queue.splice(0)
+    const events = this.queue
+    this.queue = []
+    return events
   }
 
   async takeCommand(id: string, signal: AbortSignal): Promise<HelperEvent | 'waiting-for-message' | undefined> {
@@ -105,7 +110,6 @@ export class Runner {
   async finish() {
     if (this.ended) return this.cancellation
     this.ended = true
-    // Returning the host stream cancels it without waiting for the child to exit.
     try {
       while (!(await this.pieces.next()).done) { /* Drain terminal helper output. */ }
     } catch {

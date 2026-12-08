@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [5.0.0] - 2026-12-07
+
+### Added
+
+- AGY: support [agy-fast](https://github.com/INK-Q/agy-fast). The bridge mounts its MCP server (which `agy acp` leaves out although its rules still ask for its tools), mirrors `apply_edits` as `Edit`/`Write` (plus its `verify` command), `run_checks` as `Bash` with all commands and output, and applies the sandbox to its tools by what they do instead of declining them as unknown.
+- The opt-in `orchestrator` setting appends the plugin's `ORCHESTRATOR.md` routing protocol to the system prompt. It defaults to `off`. Its `research` value also appends `ORCHESTRATOR-RESEARCH.md`, which adds research guidelines for CS, AI and software-engineering work and has Claude exchange ideas with Gemini on every substantive idea in frontier AI research.
+
+### Fixed
+
+- Codex: show each command of a parallel Code Mode script (`Promise.allSettled` over `exec_command`) as its own `Bash` call with its exit code, instead of one call holding the raw JSON result with failures shown as successes.
+- AGY report footers say `run tokens`, since AGY counts only the current run, not the whole session as Codex does.
+- Codex footers spell the sandbox as the settings do (`read-only`, `workspace-write`, `danger-full-access`).
+- `/codex` and `/agy` no longer repeat the plugin name that Claude Code already shows before their output.
+
 ## [0.4.1] - 2026-12-07
 
 ### Fixed
@@ -102,6 +116,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Reports are delivered with or without SubagentHandback.
 - The `/codex` command, plugin settings in `/config`, and a marketplace manifest.
 
+[5.0.0]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/cc-subagent-bridge--v0.4.1...cc-subagent-bridge--v5.0.0
 [0.4.1]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/8bc42f1...cc-subagent-bridge--v0.4.1
 [0.4.0]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/v0.3.0...8bc42f1
 [0.3.0]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/812177b...v0.3.0

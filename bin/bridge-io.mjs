@@ -2,6 +2,7 @@ import { once } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
+import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 
 export function watchChildTransport(client, { pipeError, exitError }) {
@@ -38,6 +39,29 @@ export function watchChildTransport(client, { pipeError, exitError }) {
   }
   child.on('error', fail)
   child.once('close', failExit)
+  client.exited = new Promise(resolve => {
+    child.once('exit', (code, signal) => {
+      client.failPipe(`exited (${signal ?? code})`)
+      resolve()
+    })
+    child.on('error', () => {
+      if (!child.pid) resolve()
+    })
+  })
+}
+
+export function readJsonLines(input, onMessage) {
+  const lines = createInterface({ input })
+  lines.on('line', line => {
+    let message
+    try {
+      message = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (message && typeof message === 'object') onMessage(message)
+  })
+  return lines
 }
 
 export function listenControl(socket, onRequest) {
@@ -95,11 +119,16 @@ export function emit(event) {
   } catch {}
 }
 
-export async function readStdin() {
+export async function runOperation(ops) {
   process.stdin.setEncoding('utf8')
   let text = ''
   for await (const chunk of process.stdin) text += chunk
-  return text
+  const req = JSON.parse(text)
+  if (Object.hasOwn(ops, req.op)) await ops[req.op](req)
+  else {
+    emit({ type: 'error', message: `unknown op ${req.op}` })
+    process.exitCode = 2
+  }
 }
 
 export function truncateCommandOutput(text) {

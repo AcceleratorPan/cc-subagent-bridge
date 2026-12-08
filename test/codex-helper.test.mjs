@@ -354,7 +354,7 @@ describe('codex-agent helper integration', () => {
       assert.equal(res.code, 0)
       assert.deepEqual(res.events.filter(e => e.type === 'command-start').map(e => e.id),
         ['native-prior', 'native-early', 'native-before-poll', 'native-separate'])
-      assert.deepEqual(res.events.filter(e => e.type === 'command' && e.id !== 'script-failure').map(e => [e.command, e.output.trimEnd()]), [
+      assert.deepEqual(res.events.filter(e => e.type === 'command' && !/^script-(?:failure|settled)/.test(e.id)).map(e => [e.command, e.output.trimEnd()]), [
         ['echo missing', 'before the script'], ['echo live', 'live'], ['echo missing', 'missing'],
         ['echo repeat', 'first'], ['echo repeat', 'second'],
         ['echo missing', 'missing'], ['echo repeat', 'second'],
@@ -362,6 +362,9 @@ describe('codex-agent helper integration', () => {
       const failed = res.events.find(e => e.type === 'command' && e.id === 'script-failure')
       assert.equal(failed?.status, 'failed')
       assert.equal(failed?.output, 'Script error: stopped')
+      assert.deepEqual(res.events.filter(e => e.type === 'command' && e.id.startsWith('script-settled')).map(e => [e.command, e.exitCode, e.output]), [
+        ['touch ro', 1, "touch: cannot touch 'ro': Read-only file system\n"], ['ls', 0, 'cli.py\n'],
+      ])
       assert.equal(res.events.find(e => e.type === 'final')?.status, 'completed')
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true })

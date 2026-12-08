@@ -1,6 +1,6 @@
 import type { $ } from './types'
 
-export type AgentMetadata = {
+type AgentMetadata = {
   backend?: string
   threadId?: string
   sessionName?: string
@@ -82,7 +82,7 @@ export async function loadSavedAgent($: $, directory: string | undefined, agentI
 export async function saveAgent($: $, agentId: string, saved: SavedAgent, metadata: AgentMetadata, report: string | undefined, reportWarning: () => Promise<void>) {
   const before = saved.metadata
   const sameMetadata = before?.backend === metadata.backend && before?.threadId === metadata.threadId && before?.sessionName === metadata.sessionName &&
-    JSON.stringify(before?.previousSettings) === JSON.stringify(metadata.previousSettings)
+    (before?.previousSettings === metadata.previousSettings || JSON.stringify(before?.previousSettings) === JSON.stringify(metadata.previousSettings))
   if (saved.file) {
     if (!sameMetadata || !saved.metadataInFile) {
       await replaceFile($, `${saved.file}.json`, JSON.stringify(metadata))

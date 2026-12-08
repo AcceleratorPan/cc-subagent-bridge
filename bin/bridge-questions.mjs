@@ -20,13 +20,13 @@ export function createQuestions(emit) {
       })
     },
 
-    answer(questionId, answer) {
-      const question = pending.get(questionId)
-      if (!question) return { status: 404, reason: 'The question is no longer pending.' }
-      const { result, reason } = question.parse(answer)
-      if (reason) return { status: 422, reason }
+    reply(data, reply) {
+      const question = pending.get(data?.questionId)
+      if (!question) return reply(404, { ok: false, reason: 'The question is no longer pending.' })
+      const { result, reason } = question.parse(data.answer)
+      if (reason) return reply(422, { ok: false, reason })
       question.finish(result)
-      return { status: 200 }
+      return reply(200, { ok: true })
     },
 
     cancelAll() {
