@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [5.0.1] - 2026-12-08
+
+### Changed
+
+- Research mode, frontier AI research: before each run, Claude sends Gemini the config changes nobody asked for that it kept, and reverts or improves any that Gemini considers a deliberate hold-back.
+- Research guidelines: diff each run's config against the protocol and the last comparable run before launch; check the diff against the request and trace new filters, exclusions, limits and self-set rules to a source; treat zero-item or idle-GPU runs as failed and check quality gates on clean reference inputs; compare curves at matched steps and keep proxy metrics apart from the target; Gemini reviews claims against logs, outputs and diffs instead of Claude's summary.
+
 ## [5.0.0] - 2026-12-07
 
 ### Added
@@ -116,6 +123,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Reports are delivered with or without SubagentHandback.
 - The `/codex` command, plugin settings in `/config`, and a marketplace manifest.
 
+[5.0.1]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/cc-subagent-bridge--v5.0.0...cc-subagent-bridge--v5.0.1
 [5.0.0]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/cc-subagent-bridge--v0.4.1...cc-subagent-bridge--v5.0.0
 [0.4.1]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/8bc42f1...cc-subagent-bridge--v0.4.1
 [0.4.0]: https://github.com/AcceleratorPan/cc-subagent-bridge/compare/v0.3.0...8bc42f1
