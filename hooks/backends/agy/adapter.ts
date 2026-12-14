@@ -19,6 +19,7 @@ function describeAgent(rawOptions: Record<string, unknown>): string {
   return [
     'Delegates a task to Google Antigravity (agy): a separate coding agent working in this same project directory with its own context, which returns one self-contained report.',
     `Use it as any subagent: give a complete brief. ${steerDesc} After it finishes, SendMessage continues the same agy session. TaskStop interrupts it; it can SendMessage you too.`,
+    'Never use broad `ps`, `pgrep`, `pkill`, or `killall` commands against `agy` or `acp` (other local Antigravity sessions may be running); always stop subagents via `TaskStop`, and if checking for stray bridge helpers in the shell, match only `cc-subagent-bridge/bin/agy-agent.mjs`.',
     'Run tasks likely to need clarification in the background.',
     'Optional first line of the prompt: `@agy model=<agy model> name=<name> effort=<low|medium|high|xhigh> sandbox=<read-only|workspace-write> new`, each key optional.',
     `The agy session is named ${NAME_PREFIX}<name> (from \`name\`, else from the description); a \`name\` that already exists in this project resumes that session, and \`new\` starts a fresh one.`,

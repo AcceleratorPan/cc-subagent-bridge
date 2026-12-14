@@ -102,6 +102,8 @@ describe('agyBackend.describeAgent & threadNotice & runCommand', () => {
     expect(desc).toContain('do not retry: tell the user.')
     expect(desc).toContain('effort=<low|medium|high|xhigh>')
     expect(desc).toContain('SendMessage')
+    expect(desc).toContain('cc-subagent-bridge/bin/agy-agent.mjs')
+    expect(desc).toContain('always stop subagents via `TaskStop`')
     expect(desc).not.toContain('xhigh|max')
     expect(agyBackend.agentTools).toContain('SendMessage')
     expect(agyBackend.outboundTools).toEqual({ send_message: 'SendMessage' })
