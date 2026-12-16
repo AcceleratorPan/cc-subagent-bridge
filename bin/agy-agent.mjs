@@ -31,6 +31,19 @@ function findConfigOption(configOptions, idOrCategory) {
   return configOptions.find(o => o?.id === idOrCategory || o?.category === idOrCategory)
 }
 
+const CATALOG_ATTEMPTS = 4
+const CATALOG_RETRY_MS = 3000
+
+/** agy's language server cannot run a turn without a model list; when its startup fetch failed, the open response has no availableModels (the static config options still list a model, so they prove nothing). Retry briefly, then proceed as before. */
+async function openWithModelCatalog(client, method, params, timeout, assertActive) {
+  for (let attempt = 1; ; attempt++) {
+    const res = await client.request(method, params, timeout)
+    if (res?.models?.availableModels?.length || attempt === CATALOG_ATTEMPTS) return res
+    await new Promise(r => setTimeout(r, CATALOG_RETRY_MS))
+    assertActive()
+  }
+}
+
 function mapUsage(rawUsage) {
   if (!rawUsage || typeof rawUsage !== 'object') return null
   const input = Number(rawUsage.inputTokens ?? 0)
@@ -389,7 +402,7 @@ async function run(req) {
         if (await claimSession(targetSessionId)) {
           const method = supportsResume ? 'session/resume' : 'session/load'
           try {
-            openRes = await client.request(method, { sessionId: targetSessionId, cwd, mcpServers }, 60_000)
+            openRes = await openWithModelCatalog(client, method, { sessionId: targetSessionId, cwd, mcpServers }, 60_000, assertActive)
             sessionId = openRes?.sessionId || targetSessionId
             if (sessionId !== targetSessionId && !await claimSession(sessionId)) {
               throw new Error(`agy session ${sessionId} is in use by another agent`)
@@ -421,7 +434,7 @@ async function run(req) {
     const created = !resumed
     if (created) {
       assertActive()
-      openRes = await client.request('session/new', { cwd, mcpServers }, 60_000)
+      openRes = await openWithModelCatalog(client, 'session/new', { cwd, mcpServers }, 60_000, assertActive)
       sessionId = openRes.sessionId
       if (!await claimSession(sessionId)) throw new Error(`agy session ${sessionId} is in use by another agent`)
     }

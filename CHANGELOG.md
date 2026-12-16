@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [5.0.2] - 2026-12-16
+
+### Fixed
+
+- AGY: when `agy acp` starts without a model list (its Google API request failed, usually a transient network error), the first turn failed with "plan model not specified". The bridge now retries opening the session up to 4 times, 3 seconds apart, until the list is present, then proceeds as before.
+
 ## [5.0.1] - 2026-12-08
 
 ### Changed
